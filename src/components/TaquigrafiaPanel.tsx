@@ -1,24 +1,41 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Mic, MicOff, Send } from "lucide-react";
+import { Check, Mic, MicOff, Send, Share2 } from "lucide-react";
 import type { ChatEntry } from "../hooks/useGptLiveSession";
+import type { AvatarMood, SuggestedMove } from "../shared/gameState";
+import { ActionDeck } from "./ActionDeck";
+import {
+  generateQuoteCard,
+  shareImageNativeOrCopy,
+} from "../utils/shareCardGenerator";
 
 interface TaquigrafiaPanelProps {
   entries: ChatEntry[];
+  headlineTicker: string;
+  scenarioBadge: string;
+  suggestedMoves: SuggestedMove[];
   isLive: boolean;
   isSendingText: boolean;
+  obstructSecondsLeft: number;
   onSendText: (message: string) => void;
   onToggleVoiceCall: () => void;
 }
 
 export function TaquigrafiaPanel({
   entries,
+  headlineTicker,
+  scenarioBadge,
+  suggestedMoves,
   isLive,
   isSendingText,
+  obstructSecondsLeft,
   onSendText,
   onToggleVoiceCall,
 }: TaquigrafiaPanelProps) {
   const [draft, setDraft] = useState("");
+  const [copiedMeta, setCopiedMeta] = useState<{ id: string; label: string } | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+
+  const isInputBlocked = isSendingText || obstructSecondsLeft > 0;
 
   useEffect(() => {
     if (feedRef.current) {
@@ -29,13 +46,46 @@ export function TaquigrafiaPanel({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed || isSendingText) return;
+    if (!trimmed || isInputBlocked) return;
     setDraft("");
     onSendText(trimmed);
   };
 
+  const handleShareQuote = async (entry: ChatEntry) => {
+    try {
+      const blob = await generateQuoteCard({
+        quote: entry.text,
+        mood: (entry.mood as AvatarMood) || "palestra",
+        badge: scenarioBadge,
+      });
+      const result = await shareImageNativeOrCopy(
+        blob,
+        `corte-bento-${entry.id}.png`,
+        "Corte do Mandato — Gabinete do Bento",
+        `"${entry.text}" — Dep. Prof. Bento Meirelles (https://gabinetedobento.pages.dev)`
+      );
+      const label =
+        result === "shared"
+          ? "Enviado!"
+          : result === "copied"
+          ? "Copiado!"
+          : "PNG salvo!";
+      setCopiedMeta({ id: entry.id, label });
+      window.setTimeout(() => {
+        setCopiedMeta((curr) => (curr?.id === entry.id ? null : curr));
+      }, 2400);
+    } catch {
+      // ignore canvas errors
+    }
+  };
+
   return (
-    <section className="panel-card chat-card" aria-label="Conversa com o Bento">
+    <section className="panel-card chat-card" aria-label="Plenária com o Prof. Bento">
+      <div className="stream-ticker-bar" aria-live="polite">
+        <span className="stream-ticker-tag">MINORIA LIVE</span>
+        <span className="stream-ticker-text">{headlineTicker}</span>
+      </div>
+
       <div className="chat-feed" ref={feedRef}>
         {entries.map((entry) => {
           if (entry.role === "system") {
@@ -47,6 +97,7 @@ export function TaquigrafiaPanel({
           }
 
           const isAssistant = entry.role === "assistant";
+          const canShare = isAssistant && entry.text.trim().length >= 24;
 
           return (
             <article
@@ -54,8 +105,28 @@ export function TaquigrafiaPanel({
               className={`msg-bubble ${isAssistant ? "is-assistant" : "is-user"}`}
             >
               <div className="msg-meta">
-                <span>{isAssistant ? "Bento" : "Você"}</span>
-                <span className="msg-time">{entry.timestamp}</span>
+                <span>{isAssistant ? "Prof. Bento" : "Você"}</span>
+                <div className="msg-meta-right">
+                  {canShare && (
+                    <button
+                      type="button"
+                      className={`quote-share-btn ${copiedMeta?.id === entry.id ? "is-done" : ""}`}
+                      onClick={() => void handleShareQuote(entry)}
+                      title="Gerar card PNG 'Corte do Mandato' para WhatsApp"
+                    >
+                      {copiedMeta?.id === entry.id ? (
+                        <>
+                          <Check size={11} /> {copiedMeta.label}
+                        </>
+                      ) : (
+                        <>
+                          <Share2 size={11} /> Corte
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <span className="msg-time">{entry.timestamp}</span>
+                </div>
               </div>
               <div className="msg-text">{entry.text}</div>
             </article>
@@ -63,9 +134,19 @@ export function TaquigrafiaPanel({
         })}
 
         {isSendingText && (
-          <div className="msg-bubble is-system">Bento está respondendo...</div>
+          <div className="msg-bubble is-system is-typing">
+            Prof. Bento está problematizando sua fala...
+          </div>
         )}
       </div>
+
+      <ActionDeck
+        moves={suggestedMoves}
+        disabled={isInputBlocked}
+        onPickMove={(prompt) => {
+          if (!isInputBlocked) onSendText(prompt);
+        }}
+      />
 
       <form className="chat-composer" onSubmit={handleSubmit}>
         <button
@@ -82,11 +163,14 @@ export function TaquigrafiaPanel({
           type="text"
           className="chat-input"
           value={draft}
+          disabled={obstructSecondsLeft > 0}
           onChange={(e) => setDraft(e.target.value)}
           placeholder={
-            isLive
-              ? "Fale no microfone ou digite aqui..."
-              : "Converse com o Bento..."
+            obstructSecondsLeft > 0
+              ? `Obstrução Regimental da Minoria (${obstructSecondsLeft}s)...`
+              : isLive
+              ? "Fale no microfone ou mande um recado aqui..."
+              : "Debata com o Prof. Bento ou use uma Carta na Manga..."
           }
           maxLength={1200}
         />
@@ -94,7 +178,7 @@ export function TaquigrafiaPanel({
         <button
           type="submit"
           className="btn-send"
-          disabled={!draft.trim() || isSendingText}
+          disabled={!draft.trim() || isInputBlocked}
           aria-label="Enviar mensagem"
         >
           <Send size={16} />

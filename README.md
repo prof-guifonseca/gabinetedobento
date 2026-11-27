@@ -1,15 +1,17 @@
-# Gabinete do Bento
+# Gabinete do Bento 2.0
 
-Interface web de diálogo escrito e por voz ao vivo com o personagem satírico 100% ficcional **Dep. Prof. Bento Meirelles (PSA/RJ)** — fusão caricata de professor de humanas / eterno líder de DCE passivo-agressivo e polemista marxista-leninista de YouTube em guerra declarada contra a responsabilidade fiscal.
+Simulador satírico da **Liderança da Minoria** e plenária ao vivo (chat escrito com streaming SSE + voz full-duplex) com o personagem 100% ficcional **Dep. Prof. Bento Meirelles (PSA/RJ)** — eterno líder de DCE, doutorando perpétuo e polemista marxista-leninista de YouTube no Anexo II em Brasília.
 
 **Produção (Cloudflare Pages):** https://gabinetedobento.pages.dev
 
-## Arquitetura
+## O que há de novo na versão 2.0
 
-- **Frontend:** React 19 + Vite + CSS editorial de humanas (avatar reativo em 4 humores + chat limpo zero-spoiler)
-- **Backend:** Hono em **Cloudflare Pages Functions / Workers** (`worker/index.ts`)
-- **Chat escrito (`POST /api/chat`):** OpenAI Responses API com **`gpt-6-luna`** (respostas curtas e adaptativas, ~150–220 caracteres)
-- **Voz ao vivo (`POST /api/live/session`):** OpenAI **`gpt-live-1.1`** full-duplex via WebRTC com voz professoral brasileira customizada via Prompt-to-Voice (`voice_...`)
+- **Identidade Institucional Fiel (Liderança da Minoria, 7 votos):** Bento jamais seria Presidente da Câmara — seu poder é obstrução regimental (*Kit Obstrução*), **Nota de Repúdio Veemente**, **Requerimento de Grupo de Trabalho Interministerial bilionário**, **Thread de 47 posts no X**, cortes virais no YouTube e guerra aberta ao Presidente **Dep. Dr. Vavá Braga** do Anexo IV.
+- **Arquitetura Dual-Brain (`gpt-6-luna` + `gpt-live-1.1`):**
+  - Chat escrito via **SSE streaming** (`POST /api/chat`) + **AI Director** estruturado (`POST /api/director`) com JSON Schema estrito (`max_output_tokens: 1800`) e fallback heurístico.
+  - Voz ao vivo WebRTC com **Standby Mode** (`wake_policy: speech`, `idle_timeout_s: 20`), deduplicação de transcrições, **injeção de eventos de bastidor ao vivo** (Assessor Kauã, Entrega de Matcha de R$ 48,90, Plantão Dep. Vavá, Dólar na Faria Lima, Print de Paris) e **Obstrução Regimental física** travando o microfone por tempo de liderança.
+- **5 Crachás/Missões & 4 Medidores Próprios:** *Visita à Liderança (Livre)*, *Operação Planilha do Excel*, *Flagra na Executiva pra Paris*, *Dono da Padaria da Esquina* e *Kit Obstrução contra o Vavá* — acompanhando **Cortes / Bolha**, **Emissão Soberana / Rombo (R$ Bilhões)**, **Hipocrisia Exposta** e **Paciência Epistemológica**.
+- **6 Retratos Coesos + Sound Design Procedural + Cards PNG (Web Share API):** retratos `neutro`, `falando`, `palestra`, `crise`, **`live`** (estúdio de podcast/YouTube) e **`matcha`** (matcha de R$ 48 + passaporte Paris), sintetizador Web Audio (`bentoSfx.ts`) e exportação PNG 1080×1080 pronta para WhatsApp.
 
 ## Rodando localmente
 
@@ -22,17 +24,10 @@ Interface web de diálogo escrito e por voz ao vivo com o personagem satírico 1
    npm install
    npm run dev
    ```
-3. Validação e testes:
+3. Validação, testes e deploy Pages:
    ```bash
    npm run check
    npm test
-   npm run build
+   npm run build:pages
+   npm run deploy
    ```
-
-## Variáveis de ambiente (Cloudflare Pages)
-
-- `OPENAI_API_KEY` *(Secret)* — chave da OpenAI
-- `GPT_LIVE_MODEL` — padrão `gpt-live-1.1`
-- `OPENAI_TEXT_MODEL` — padrão `gpt-6-luna`
-- `DEFAULT_VOICE` — `voice_...` (Prompt-to-Voice) ou preset nativo (`tempo`, `bossa`)
-- `ACCESS_CODE` *(Opcional)* — senha de acesso ao gabinete

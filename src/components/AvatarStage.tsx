@@ -1,17 +1,28 @@
 import type { CSSProperties } from "react";
-import { Mic, MicOff, PhoneOff } from "lucide-react";
-import type { AvatarMood } from "../shared/persona";
+import { FileText, Megaphone, Mic, MicOff, PhoneOff, Radio } from "lucide-react";
+import type {
+  AvatarMood,
+  BackstageInterrupt,
+  CabinetDocument,
+} from "../shared/gameState";
 import type { LiveConnectionState } from "../hooks/useGptLiveSession";
 
 interface AvatarStageProps {
   mood: AvatarMood;
   status: LiveConnectionState;
   isSpeaking: boolean;
+  isStandby: boolean;
   isMuted: boolean;
+  isForceMuted: boolean;
+  isBookShaking: boolean;
+  obstructSecondsLeft: number;
   voiceLevel: number;
   inputLevel: number;
   remainingSeconds: number;
   error: string | null;
+  activeInterrupt: BackstageInterrupt | null;
+  documents: CabinetDocument[];
+  onInspectDocument: (doc: CabinetDocument) => void;
   onStartLive: () => void;
   onStopLive: () => void;
   onToggleMute: () => void;
@@ -23,6 +34,17 @@ const AVATAR_SOURCES: Record<AvatarMood, string> = {
   falando: "/avatars/bento-falando.jpg",
   palestra: "/avatars/bento-palestra.jpg",
   crise: "/avatars/bento-crise.jpg",
+  live: "/avatars/bento-live.jpg",
+  matcha: "/avatars/bento-matcha.jpg",
+};
+
+const MOOD_LABELS: Record<AvatarMood, string> = {
+  neutro: "Na Liderança",
+  falando: "Problematizando",
+  palestra: "Modo Palestra",
+  crise: "Repúdio Veemente!",
+  live: "Gravando Corte",
+  matcha: "Descanso Laboral",
 };
 
 function formatTimer(seconds: number): string {
@@ -35,11 +57,18 @@ export function AvatarStage({
   mood,
   status,
   isSpeaking,
+  isStandby,
   isMuted,
+  isForceMuted,
+  isBookShaking,
+  obstructSecondsLeft,
   voiceLevel,
   inputLevel,
   remainingSeconds,
   error,
+  activeInterrupt,
+  documents,
+  onInspectDocument,
   onStartLive,
   onStopLive,
   onToggleMute,
@@ -61,7 +90,10 @@ export function AvatarStage({
   } as CSSProperties;
 
   return (
-    <aside className="panel-card avatar-stage" aria-label="Dep. Prof. Bento Meirelles">
+    <aside
+      className={`panel-card avatar-stage ${isBookShaking ? "is-book-shaking" : ""}`}
+      aria-label="Dep. Prof. Bento Meirelles"
+    >
       <div
         className={`avatar-viewport ${isSpeaking ? "is-speaking" : ""}`}
         data-mood={activeMood}
@@ -79,10 +111,43 @@ export function AvatarStage({
         <div className="avatar-vignette" />
         <div className="avatar-halo" />
 
+        {/* Overlay de Estúdio / Liderança da Minoria */}
+        <div className="stream-bug">
+          <span className={`stream-dot ${status === "live" || activeMood === "live" ? "is-live" : ""}`} />
+          <span>
+            {status === "live"
+              ? isStandby
+                ? "EM ESPERA · ANEXO II"
+                : "AO VIVO · CANAL DO MANDATO"
+              : "LIDERANÇA DA MINORIA · ANEXO II"}
+          </span>
+          <span className="stream-mood-pill">{MOOD_LABELS[activeMood]}</span>
+        </div>
+
+        {/* Interrupção de Bastidor (Kauã / Matcha / Dep. Vavá / DCE) */}
+        {activeInterrupt && (
+          <div className="interrupt-ribbon" role="status">
+            <Radio size={13} />
+            <div>
+              <strong>{activeInterrupt.badge}</strong>
+              <span>{activeInterrupt.headline}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Selo de Obstrução Regimental */}
+        {obstructSecondsLeft > 0 && (
+          <div className="obstruct-overlay" role="alert">
+            <Megaphone size={22} />
+            <strong>OBSTRUÇÃO REGIMENTAL · TEMPO DE LIDERANÇA</strong>
+            <span>Prof. Bento palestrou por cima ({obstructSecondsLeft}s)...</span>
+          </div>
+        )}
+
         <div className="avatar-caption">
           <div>
             <p className="avatar-name">Prof. Bento Meirelles</p>
-            <p className="avatar-role">Deputado Federal • PSA/RJ</p>
+            <p className="avatar-role">Líder da Minoria · PSA/RJ</p>
           </div>
           <div className="eq-bars" aria-hidden="true">
             {eqHeights.map((h, idx) => (
@@ -94,7 +159,9 @@ export function AvatarStage({
                   background:
                     activeMood === "crise"
                       ? "var(--danger)"
-                      : activeMood === "palestra"
+                      : activeMood === "matcha"
+                      ? "var(--matcha)"
+                      : activeMood === "palestra" || activeMood === "live"
                       ? "var(--amber)"
                       : "var(--terracotta)",
                 }}
@@ -115,19 +182,20 @@ export function AvatarStage({
             >
               <Mic size={18} />
               {status === "connecting"
-                ? "Entrando no gabinete..."
-                : "Falar com o Bento"}
+                ? "Entrando na Liderança..."
+                : "Falar ao vivo com o Bento"}
             </button>
           ) : (
             <>
               <button
                 type="button"
                 className={`btn-secondary ${isMuted ? "is-muted" : ""}`}
+                disabled={isForceMuted}
                 onClick={onToggleMute}
                 aria-label={isMuted ? "Ativar microfone" : "Silenciar microfone"}
               >
                 {isMuted ? <MicOff size={17} /> : <Mic size={17} />}
-                {isMuted ? "Mutado" : "Mic"}
+                {isForceMuted ? "Obstruído" : isMuted ? "Mutado" : "Mic"}
               </button>
               <button
                 type="button"
@@ -144,7 +212,7 @@ export function AvatarStage({
         {status === "live" && (
           <div className="live-footer-meta">
             <div className="mic-meter-row">
-              <span>{isMuted ? "MUDO" : "MIC"}</span>
+              <span>{isForceMuted ? "OBSTR." : isMuted ? "MUDO" : "MIC"}</span>
               <div className="mic-meter-track">
                 <div
                   className="mic-meter-fill"
@@ -161,6 +229,32 @@ export function AvatarStage({
               >
                 +3m
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Pasta de Atos da Liderança da Minoria */}
+        {documents.length > 0 && (
+          <div className="desk-folder">
+            <span className="desk-folder-label">
+              Atos da Minoria ({documents.length})
+            </span>
+            <div className="desk-folder-list">
+              {documents.map((doc) => (
+                <button
+                  key={doc.id}
+                  type="button"
+                  className="doc-pill-btn"
+                  onClick={() => onInspectDocument(doc)}
+                >
+                  <FileText size={13} />
+                  {doc.action.type === "protocolar_nota_repudio"
+                    ? "Nota de Repúdio"
+                    : doc.action.type === "criar_gt_ministerio"
+                    ? `GT · R$ ${doc.action.custoBilhoes}B`
+                    : `Thread 1/${doc.action.totalPosts}`}
+                </button>
+              ))}
             </div>
           </div>
         )}
