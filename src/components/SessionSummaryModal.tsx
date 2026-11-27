@@ -34,6 +34,10 @@ export function SessionSummaryModal({
 
   const arch = classifyVisitorArchetype(ledger);
   const scenario = SCENARIOS[ledger.scenarioId] ?? SCENARIOS.livre;
+  const modalHeadline =
+    ledger.endedTitle && ledger.endedTitle !== arch.title
+      ? ledger.endedTitle
+      : "Resumo da Plenária";
 
   const handleShare = async (mode: "copy" | "download") => {
     setBusy(true);
@@ -76,12 +80,12 @@ export function SessionSummaryModal({
         className="modal-card modal-wide summary-card"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-header-row">
+        <div className="modal-header-row is-sticky">
           <div>
             <p className="modal-kicker">
               BOLETIM DA LIDERANÇA DA MINORIA · {scenario.title.toUpperCase()}
             </p>
-            <h3>{ledger.endedTitle || arch.title}</h3>
+            <h3>{modalHeadline}</h3>
           </div>
           <button
             type="button"
@@ -108,7 +112,7 @@ export function SessionSummaryModal({
           </div>
           <div className="summary-stat">
             <span>Emissão Soberana</span>
-            <strong>R$ {ledger.meters.romboBilhoes}B</strong>
+            <strong className="nowrap-val">R$&nbsp;{ledger.meters.romboBilhoes}B</strong>
           </div>
           <div className="summary-stat">
             <span>Hipocrisia Exposta</span>
@@ -159,8 +163,8 @@ export function SessionSummaryModal({
             disabled={busy}
             onClick={() => void handleShare("copy")}
           >
-            <Copy size={16} />
-            {statusMsg || "Copiar Boletim p/ WhatsApp"}
+            <Copy size={15} />
+            {statusMsg || "Copiar PNG"}
           </button>
           <button
             type="button"
@@ -168,18 +172,18 @@ export function SessionSummaryModal({
             disabled={busy}
             onClick={() => void handleShare("download")}
           >
-            <Download size={16} />
+            <Download size={15} />
             Baixar PNG
           </button>
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-secondary is-full-mobile"
             onClick={() => {
               onClose();
               onRestart();
             }}
           >
-            <RotateCcw size={16} />
+            <RotateCcw size={15} />
             Nova Plenária
           </button>
         </div>

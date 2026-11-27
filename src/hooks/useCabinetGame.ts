@@ -209,7 +209,7 @@ export function useCabinetGame() {
           }, 3400);
         }
 
-        // Tactile Minority Leadership Actions
+        // Tactile Minority Leadership Actions (Documents appear as inline clickable cards — never hijacking the screen!)
         if (firedAction.type === "bater_manual_mesa") {
           triggerBookShake();
           params.onSystemEvent(
@@ -223,22 +223,10 @@ export function useCabinetGame() {
           );
         } else if (firedAction.type === "protocolar_nota_repudio" && newDocument) {
           bentoSfx.playStampNote();
-          setActiveDocument(newDocument);
-          params.onSystemEvent(
-            `📝 Nota de Repúdio ${firedAction.numero} protocolada (${firedAction.assinaturas} assinaturas) contra ${firedAction.alvo}!`
-          );
         } else if (firedAction.type === "criar_gt_ministerio" && newDocument) {
           bentoSfx.playStampNote();
-          setActiveDocument(newDocument);
-          params.onSystemEvent(
-            `🏛️ Requerimento protocolado: "${firedAction.nomeOrgao}" (R$ ${firedAction.custoBilhoes}B em emissão soberana)!`
-          );
         } else if (firedAction.type === "postar_thread_x" && newDocument) {
           bentoSfx.playSocialPing();
-          setActiveDocument(newDocument);
-          params.onSystemEvent(
-            `🧵 @ProfBentoPSA abriu thread de ${firedAction.totalPosts} posts no X sobre esta audiência!`
-          );
         }
 
         // Organic Backstage Interrupts
@@ -329,7 +317,7 @@ export function useCabinetGame() {
           window.setTimeout(() => setShowSummary(true), 1200);
         }
 
-        return { patch, ledger: finalLedger };
+        return { patch, ledger: finalLedger, newDocument };
       } catch {
         return null;
       }

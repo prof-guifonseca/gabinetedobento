@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Check, Mic, MicOff, Send, Share2 } from "lucide-react";
+import { Check, FileText, Mic, MicOff, Send, Share2 } from "lucide-react";
 import type { ChatEntry } from "../hooks/useGptLiveSession";
-import type { AvatarMood, SuggestedMove } from "../shared/gameState";
+import type { AvatarMood, CabinetDocument, SuggestedMove } from "../shared/gameState";
 import { ActionDeck } from "./ActionDeck";
 import {
   generateQuoteCard,
@@ -18,6 +18,33 @@ interface TaquigrafiaPanelProps {
   obstructSecondsLeft: number;
   onSendText: (message: string) => void;
   onToggleVoiceCall: () => void;
+  onInspectDocument: (doc: CabinetDocument) => void;
+}
+
+function getDocumentCardMeta(doc: CabinetDocument): {
+  tag: string;
+  title: string;
+  subtitle: string;
+} {
+  if (doc.action.type === "protocolar_nota_repudio") {
+    return {
+      tag: `NOTA DE REPÚDIO · ${doc.action.numero}`,
+      title: doc.action.titulo,
+      subtitle: `Alvo: ${doc.action.alvo} (${doc.action.assinaturas} assinaturas)`,
+    };
+  }
+  if (doc.action.type === "criar_gt_ministerio") {
+    return {
+      tag: `REQUERIMENTO DE GT · R$ ${doc.action.custoBilhoes}B`,
+      title: doc.action.nomeOrgao,
+      subtitle: `${doc.action.vagasDce.toLocaleString("pt-BR")} vagas de DCE · Prazo: ${doc.action.prazoRelatorio}`,
+    };
+  }
+  return {
+    tag: `THREAD NO X · 1/${doc.action.totalPosts}`,
+    title: `${doc.action.handle} publicou um fio ao vivo`,
+    subtitle: doc.action.postInicial.slice(0, 95),
+  };
 }
 
 export function TaquigrafiaPanel({
@@ -30,17 +57,24 @@ export function TaquigrafiaPanel({
   obstructSecondsLeft,
   onSendText,
   onToggleVoiceCall,
+  onInspectDocument,
 }: TaquigrafiaPanelProps) {
   const [draft, setDraft] = useState("");
+  const [sharingId, setSharingId] = useState<string | null>(null);
   const [copiedMeta, setCopiedMeta] = useState<{ id: string; label: string } | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
 
   const isInputBlocked = isSendingText || obstructSecondsLeft > 0;
 
+  // Bulletproof scroll-to-bottom on every entry delta, new document card, or typing indicator
   useEffect(() => {
-    if (feedRef.current) {
-      feedRef.current.scrollTop = feedRef.current.scrollHeight;
-    }
+    const feed = feedRef.current;
+    if (!feed) return;
+    const raf = requestAnimationFrame(() => {
+      feed.scrollTop = feed.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
   }, [entries, isSendingText]);
 
   const handleSubmit = (e: FormEvent) => {
@@ -51,7 +85,16 @@ export function TaquigrafiaPanel({
     onSendText(trimmed);
   };
 
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  };
+
   const handleShareQuote = async (entry: ChatEntry) => {
+    if (sharingId) return;
+    setSharingId(entry.id);
     try {
       const blob = await generateQuoteCard({
         quote: entry.text,
@@ -71,23 +114,60 @@ export function TaquigrafiaPanel({
           ? "Copiado!"
           : "PNG salvo!";
       setCopiedMeta({ id: entry.id, label });
+      showToast(
+        result === "shared"
+          ? "Card compartilhado!"
+          : result === "copied"
+          ? "Card PNG copiado! Cole no WhatsApp."
+          : "Card PNG salvo no seu dispositivo!"
+      );
       window.setTimeout(() => {
         setCopiedMeta((curr) => (curr?.id === entry.id ? null : curr));
-      }, 2400);
+      }, 2600);
     } catch {
-      // ignore canvas errors
+      showToast("Não foi possível gerar o card agora.");
+    } finally {
+      setSharingId(null);
     }
   };
 
   return (
     <section className="panel-card chat-card" aria-label="Plenária com o Prof. Bento">
-      <div className="stream-ticker-bar" aria-live="polite">
-        <span className="stream-ticker-tag">MINORIA LIVE</span>
+      <div className="stream-ticker-bar" aria-live="polite" title={headlineTicker}>
+        <span className="stream-ticker-tag">MINORIA</span>
         <span className="stream-ticker-text">{headlineTicker}</span>
       </div>
 
+      {toastMsg && (
+        <div className="chat-toast" role="status">
+          {toastMsg}
+        </div>
+      )}
+
       <div className="chat-feed" ref={feedRef}>
         {entries.map((entry) => {
+          if (entry.document) {
+            const doc = entry.document;
+            const meta = getDocumentCardMeta(doc);
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                className="inline-doc-card"
+                onClick={() => onInspectDocument(doc)}
+              >
+                <div className="inline-doc-top">
+                  <span className="inline-doc-tag">
+                    <FileText size={12} /> {meta.tag}
+                  </span>
+                  <span className="inline-doc-cta">Abrir &amp; PNG →</span>
+                </div>
+                <strong className="inline-doc-title">{meta.title}</strong>
+                <span className="inline-doc-sub">{meta.subtitle}</span>
+              </button>
+            );
+          }
+
           if (entry.role === "system") {
             return (
               <div key={entry.id} className="msg-bubble is-system">
@@ -98,6 +178,8 @@ export function TaquigrafiaPanel({
 
           const isAssistant = entry.role === "assistant";
           const canShare = isAssistant && entry.text.trim().length >= 24;
+          const isBusy = sharingId === entry.id;
+          const isDone = copiedMeta?.id === entry.id;
 
           return (
             <article
@@ -110,11 +192,14 @@ export function TaquigrafiaPanel({
                   {canShare && (
                     <button
                       type="button"
-                      className={`quote-share-btn ${copiedMeta?.id === entry.id ? "is-done" : ""}`}
+                      className={`quote-share-btn ${isDone ? "is-done" : ""}`}
+                      disabled={isBusy}
                       onClick={() => void handleShareQuote(entry)}
                       title="Gerar card PNG 'Corte do Mandato' para WhatsApp"
                     >
-                      {copiedMeta?.id === entry.id ? (
+                      {isBusy ? (
+                        "Gerando..."
+                      ) : isDone ? (
                         <>
                           <Check size={11} /> {copiedMeta.label}
                         </>
@@ -167,10 +252,10 @@ export function TaquigrafiaPanel({
           onChange={(e) => setDraft(e.target.value)}
           placeholder={
             obstructSecondsLeft > 0
-              ? `Obstrução Regimental da Minoria (${obstructSecondsLeft}s)...`
+              ? `Obstrução da Minoria (${obstructSecondsLeft}s)...`
               : isLive
-              ? "Fale no microfone ou mande um recado aqui..."
-              : "Debata com o Prof. Bento ou use uma Carta na Manga..."
+              ? "Fale ou digite aqui..."
+              : "Fale com o Prof. Bento..."
           }
           maxLength={1200}
         />
