@@ -25,14 +25,62 @@ async function ensureFontsReady(): Promise<void> {
   }
 }
 
-function loadImage(src: string): Promise<HTMLImageElement | null> {
+function loadImage(
+  src: string,
+  timeoutMs = 6000
+): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
+    let settled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
     img.src = src;
   });
+}
+
+function splitLongToken(
+  ctx: CanvasRenderingContext2D,
+  token: string,
+  maxWidth: number
+): string[] {
+  if (ctx.measureText(token).width <= maxWidth) return [token];
+  const parts: string[] = [];
+  let chunk = "";
+  for (const ch of token) {
+    const candidate = chunk + ch;
+    if (chunk && ctx.measureText(candidate).width > maxWidth) {
+      parts.push(chunk);
+      chunk = ch;
+    } else {
+      chunk = candidate;
+    }
+  }
+  if (chunk) parts.push(chunk);
+  return parts;
+}
+
+function fitWithEllipsis(
+  ctx: CanvasRenderingContext2D,
+  line: string,
+  maxWidth: number
+): string {
+  let base = line.replace(/[.,;!?…\s]*$/, "");
+  while (base.length > 1 && ctx.measureText(`${base}…`).width > maxWidth) {
+    base = base.slice(0, -1).trimEnd();
+  }
+  return `${base}…`;
 }
 
 function wrapText(
@@ -41,25 +89,50 @@ function wrapText(
   maxWidth: number,
   maxLines: number
 ): string[] {
-  const words = text.trim().split(/\s+/);
+  const rawWords = text.trim().split(/\s+/).filter(Boolean);
+  if (rawWords.length === 0) return [];
+
+  const tokens: string[] = [];
+  for (const w of rawWords) {
+    tokens.push(...splitLongToken(ctx, w, maxWidth));
+  }
+
   const lines: string[] = [];
   let current = "";
+  let truncated = false;
 
-  for (const word of words) {
-    const test = current ? `${current} ${word}` : word;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const test = current ? `${current} ${token}` : token;
     if (ctx.measureText(test).width <= maxWidth) {
       current = test;
     } else {
-      if (current) lines.push(current);
-      current = word;
-      if (lines.length >= maxLines) break;
+      if (current) {
+        lines.push(current);
+      }
+      if (lines.length >= maxLines) {
+        truncated = true;
+        current = "";
+        break;
+      }
+      current = token;
     }
   }
-  if (current && lines.length < maxLines) {
-    lines.push(current);
+
+  if (current) {
+    if (lines.length < maxLines) {
+      lines.push(current);
+    } else {
+      truncated = true;
+    }
   }
-  if (lines.length === maxLines && words.join(" ").length > lines.join(" ").length) {
-    lines[maxLines - 1] = `${lines[maxLines - 1].replace(/[.,;!?]*$/, "")}…`;
+
+  if (truncated && lines.length > 0) {
+    lines[lines.length - 1] = fitWithEllipsis(
+      ctx,
+      lines[lines.length - 1],
+      maxWidth
+    );
   }
   return lines;
 }
@@ -70,14 +143,24 @@ function drawStamp(
   x: number,
   y: number,
   color = "#9e1c32",
-  angleRad = -0.13
+  angleRad = -0.13,
+  maxWidth = 360
 ) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angleRad);
-  ctx.font = '700 30px "IBM Plex Mono", monospace';
-  const width = ctx.measureText(text).width + 44;
-  const height = 60;
+
+  let fontSize = 30;
+  ctx.font = `700 ${fontSize}px "IBM Plex Mono", monospace`;
+  while (fontSize > 18 && ctx.measureText(text).width + 40 > maxWidth) {
+    fontSize -= 2;
+    ctx.font = `700 ${fontSize}px "IBM Plex Mono", monospace`;
+  }
+
+  const textW = Math.min(ctx.measureText(text).width, maxWidth - 32);
+  const width = textW + 36;
+  const height = Math.round(fontSize * 1.9);
+
   ctx.strokeStyle = color;
   ctx.lineWidth = 5;
   ctx.strokeRect(-width / 2, -height / 2, width, height);
@@ -86,7 +169,7 @@ function drawStamp(
   ctx.fillStyle = color;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(text, 0, 2);
+  ctx.fillText(text, 0, 2, maxWidth - 32);
   ctx.restore();
 }
 
@@ -149,7 +232,7 @@ export async function generateQuoteCard(params: {
   ctx.fillRect(82, 82, 410, 44);
   ctx.fillStyle = "#ffffff";
   ctx.font = '700 19px "IBM Plex Mono", monospace';
-  ctx.fillText("● CORTE DO MANDATO · MINORIA", 102, 111);
+  ctx.fillText("● CORTE DO MANDATO · MINORIA", 102, 111, 380);
 
   if (params.badge) {
     ctx.fillStyle = "rgba(32, 18, 22, 0.92)";
@@ -160,7 +243,7 @@ export async function generateQuoteCard(params: {
     ctx.fillStyle = "#f7e5c5";
     ctx.font = '600 18px "IBM Plex Mono", monospace';
     ctx.textAlign = "center";
-    ctx.fillText(params.badge.toUpperCase().slice(0, 22), 859, 111);
+    ctx.fillText(params.badge.toUpperCase().slice(0, 22), 859, 111, 256);
     ctx.textAlign = "left";
   }
 
@@ -205,7 +288,6 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
   const ctx = canvas.getContext("2d")!;
 
   if (doc.action.type === "postar_thread_x") {
-    // Dark social thread card
     ctx.fillStyle = "#110b0e";
     ctx.fillRect(0, 0, 1080, 1080);
     ctx.strokeStyle = "#e07a5f";
@@ -213,26 +295,33 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
     ctx.strokeRect(42, 42, 996, 996);
 
     ctx.fillStyle = "#b8243d";
-    ctx.fillRect(86, 86, 420, 44);
+    ctx.fillRect(86, 86, 440, 44);
     ctx.fillStyle = "#ffffff";
     ctx.font = '700 20px "IBM Plex Mono", monospace';
-    ctx.fillText(`🧵 FIO DE ${doc.action.totalPosts} POSTS · AO VIVO`, 104, 115);
+    ctx.fillText(`🧵 FIO DE ${doc.action.totalPosts} POSTS · AO VIVO`, 104, 115, 410);
 
     ctx.fillStyle = "#f9f1e8";
     ctx.font = '700 32px "Plus Jakarta Sans", system-ui, sans-serif';
     ctx.fillText("Prof. Bento Meirelles ✊🍵", 86, 198);
     ctx.fillStyle = "#c9b5ad";
     ctx.font = '500 22px "IBM Plex Mono", monospace';
-    ctx.fillText(`${doc.action.handle} · Líder da Minoria · ${doc.createdAt}`, 86, 234);
+    ctx.fillText(
+      `${doc.action.handle} · Líder da Minoria · ${doc.createdAt}`,
+      86,
+      234,
+      900
+    );
 
     ctx.fillStyle = "#fff6ee";
     ctx.font = '500 40px "Fraunces", Georgia, serif';
-    const postLines = wrapText(ctx, doc.action.postInicial, 900, 8);
+    const postLines = wrapText(ctx, doc.action.postInicial, 900, 7);
     postLines.forEach((l, i) => ctx.fillText(l, 86, 332 + i * 58));
 
     ctx.fillStyle = "#e2b06b";
-    ctx.font = '600 24px "IBM Plex Mono", monospace';
-    ctx.fillText(doc.action.hashtags, 86, 842);
+    ctx.font = '600 23px "IBM Plex Mono", monospace';
+    const tagLines = wrapText(ctx, doc.action.hashtags, 900, 2);
+    const tagStartY = tagLines.length > 1 ? 820 : 842;
+    tagLines.forEach((l, i) => ctx.fillText(l, 86, tagStartY + i * 32, 900));
 
     ctx.strokeStyle = "rgba(224, 122, 95, 0.35)";
     ctx.lineWidth = 2;
@@ -243,7 +332,7 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
 
     ctx.fillStyle = "#e07a5f";
     ctx.font = '700 24px "IBM Plex Mono", monospace';
-    ctx.fillText(`❤️ ${doc.action.curtidas}   🔁 4,1 mil   💬 982`, 86, 952);
+    ctx.fillText(`❤️ ${doc.action.curtidas}   🔁 4,1 mil   💬 982`, 86, 952, 540);
 
     ctx.fillStyle = "#c9b5ad";
     ctx.textAlign = "right";
@@ -266,7 +355,12 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
   ctx.fillStyle = "#3a1520";
   ctx.textAlign = "center";
   ctx.font = '700 21px "IBM Plex Mono", monospace';
-  ctx.fillText("LIDERANÇA DA MINORIA · CÂMARA DOS DEPUTADOS · ANEXO II", 540, 114);
+  ctx.fillText(
+    "LIDERANÇA DA MINORIA · CÂMARA DOS DEPUTADOS · ANEXO II",
+    540,
+    114,
+    900
+  );
 
   const isNota = doc.action.type === "protocolar_nota_repudio";
 
@@ -276,7 +370,8 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
       ? "NOTA DE REPÚDIO VEEMENTE"
       : "REQUERIMENTO DE GRUPO DE TRABALHO",
     540,
-    174
+    174,
+    900
   );
 
   ctx.fillStyle = "#6c4b4e";
@@ -284,7 +379,8 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
   ctx.fillText(
     `BANCADA DO PSA/RJ · REGISTRO ${doc.createdAt} · SÁTIRA FICCIONAL`,
     540,
-    214
+    214,
+    900
   );
 
   ctx.strokeStyle = "#3a1520";
@@ -302,12 +398,13 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
     ctx.fillText(
       `PROTOCOLO: ${doc.action.numero} · ${doc.action.assinaturas} ASSINATURAS`,
       96,
-      298
+      298,
+      880
     );
 
     ctx.fillStyle = "#9e1c32";
     ctx.font = '700 34px "Fraunces", Georgia, serif';
-    const titleLines = wrapText(ctx, `ALVO: ${doc.action.alvo}`, 880, 2);
+    const titleLines = wrapText(ctx, `ALVO: ${doc.action.alvo}`, 600, 2);
     titleLines.forEach((l, i) => ctx.fillText(l, 96, 368 + i * 46));
 
     ctx.fillStyle = "#221216";
@@ -315,18 +412,19 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
     const txtLines = wrapText(ctx, doc.action.texto, 880, 7);
     txtLines.forEach((l, i) => ctx.fillText(l, 96, 504 + i * 48));
 
-    drawStamp(ctx, "VEEMENTE!", 790, 340, "#9e1c32", -0.14);
+    drawStamp(ctx, "VEEMENTE!", 810, 358, "#9e1c32", -0.14, 280);
   } else if (doc.action.type === "criar_gt_ministerio") {
     ctx.font = '700 23px "IBM Plex Mono", monospace';
     ctx.fillText(
       `CUSTO EM EMISSÃO SOBERANA · PRAZO: ${doc.action.prazoRelatorio.toUpperCase()}`,
       96,
-      296
+      296,
+      880
     );
 
     ctx.fillStyle = "#9e1c32";
     ctx.font = '700 66px "Fraunces", Georgia, serif';
-    ctx.fillText(`R$ ${doc.action.custoBilhoes} BILHÕES`, 96, 384);
+    ctx.fillText(`R$ ${doc.action.custoBilhoes} BILHÕES`, 96, 384, 580);
 
     ctx.fillStyle = "#221216";
     ctx.font = '700 32px "Fraunces", Georgia, serif';
@@ -344,7 +442,8 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
     ctx.fillText(
       `COTAS DE EGRESSOS DE DCE: ${doc.action.vagasDce.toLocaleString("pt-BR")} VAGAS VITALÍCIAS`,
       118,
-      670
+      670,
+      844
     );
 
     ctx.fillStyle = "#2b191d";
@@ -352,7 +451,7 @@ export async function generateDocumentCard(doc: CabinetDocument): Promise<Blob> 
     const objLines = wrapText(ctx, doc.action.objetivo, 844, 4);
     objLines.forEach((l, i) => ctx.fillText(l, 118, 714 + i * 32));
 
-    drawStamp(ctx, "EMISSÃO SOBERANA", 770, 415, "#9e1c32", -0.12);
+    drawStamp(ctx, "EMISSÃO SOBERANA", 790, 385, "#9e1c32", -0.12, 340);
   }
 
   ctx.strokeStyle = "#3a1520";
@@ -396,11 +495,12 @@ export async function generateDossierCard(ledger: SessionLedger): Promise<Blob> 
   ctx.strokeRect(36, 36, 1008, 1008);
 
   ctx.fillStyle = "#e2b06b";
-  ctx.font = '700 21px "IBM Plex Mono", monospace';
+  ctx.font = '700 20px "IBM Plex Mono", monospace';
   ctx.fillText(
-    `BOLETIM DA PLENÁRIA • ${scenario.title.toUpperCase()} • LIDERANÇA DA MINORIA`,
+    `BOLETIM DA PLENÁRIA • ${scenario.title.toUpperCase()}`,
     76,
-    102
+    102,
+    650
   );
 
   const mood = ledger.bestQuote?.mood || "palestra";
@@ -430,10 +530,26 @@ export async function generateDossierCard(ledger: SessionLedger): Promise<Blob> 
   subLines.forEach((l, i) => ctx.fillText(l, 76, 304 + i * 36));
 
   const stats = [
-    { label: "ENGAJAMENTO / CORTES", value: `${ledger.meters.engajamento}%`, color: "#e07a5f" },
-    { label: "EMISSÃO SOBERANA", value: `R$ ${ledger.meters.romboBilhoes}B`, color: "#ff7280" },
-    { label: "HIPOCRISIA EXPOSTA", value: `${ledger.meters.hipocrisia}%`, color: "#e2b06b" },
-    { label: "ATOS DA MINORIA", value: `${ledger.documents.length}`, color: "#f3c78d" },
+    {
+      label: "ENGAJAMENTO / CORTES",
+      value: `${ledger.meters.engajamento}%`,
+      color: "#e07a5f",
+    },
+    {
+      label: "EMISSÃO SOBERANA",
+      value: `R$ ${ledger.meters.romboBilhoes}B`,
+      color: "#ff7280",
+    },
+    {
+      label: "HIPOCRISIA EXPOSTA",
+      value: `${ledger.meters.hipocrisia}%`,
+      color: "#e2b06b",
+    },
+    {
+      label: "ATOS DA MINORIA",
+      value: `${ledger.documents.length}`,
+      color: "#f3c78d",
+    },
   ];
 
   stats.forEach((st, idx) => {
@@ -473,7 +589,7 @@ export async function generateDossierCard(ledger: SessionLedger): Promise<Blob> 
   const qLines = wrapText(ctx, `“${quoteText}”`, 872, 4);
   qLines.forEach((l, i) => ctx.fillText(l, 104, 770 + i * 38));
 
-  drawStamp(ctx, arch.stamp, 790, 954, "#e2b06b", -0.07);
+  drawStamp(ctx, arch.stamp, 775, 964, "#e2b06b", -0.06, 390);
 
   ctx.fillStyle = "#d1bdb6";
   ctx.font = '600 22px "IBM Plex Mono", monospace';
@@ -521,7 +637,7 @@ export async function shareImageNativeOrCopy(
   filename: string,
   title = "Gabinete do Bento",
   text = "Olha o que o Prof. Bento aprontou na Liderança da Minoria: https://gabinetedobento.pages.dev"
-): Promise<"shared" | "copied" | "downloaded"> {
+): Promise<"shared" | "copied" | "downloaded" | "cancelled"> {
   try {
     if (
       typeof navigator !== "undefined" &&
@@ -539,7 +655,7 @@ export async function shareImageNativeOrCopy(
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
-      return "shared";
+      return "cancelled";
     }
   }
   return copyImageOrDownload(blob, filename);

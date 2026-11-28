@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, FileText, Mic, MicOff, Send, Share2 } from "lucide-react";
-import type { ChatEntry } from "../hooks/useGptLiveSession";
+import type { ChatEntry, LiveConnectionState } from "../hooks/useGptLiveSession";
 import type { AvatarMood, CabinetDocument, SuggestedMove } from "../shared/gameState";
 import { ActionDeck } from "./ActionDeck";
 import {
@@ -13,7 +13,7 @@ interface TaquigrafiaPanelProps {
   headlineTicker: string;
   scenarioBadge: string;
   suggestedMoves: SuggestedMove[];
-  isLive: boolean;
+  liveStatus: LiveConnectionState;
   isSendingText: boolean;
   obstructSecondsLeft: number;
   onSendText: (message: string) => void;
@@ -52,7 +52,7 @@ export function TaquigrafiaPanel({
   headlineTicker,
   scenarioBadge,
   suggestedMoves,
-  isLive,
+  liveStatus,
   isSendingText,
   obstructSecondsLeft,
   onSendText,
@@ -64,34 +64,53 @@ export function TaquigrafiaPanel({
   const [copiedMeta, setCopiedMeta] = useState<{ id: string; label: string } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const toastTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
+  const isLive = liveStatus === "live";
+  const isConnecting = liveStatus === "connecting";
   const isInputBlocked = isSendingText || obstructSecondsLeft > 0;
 
-  // Bulletproof scroll-to-bottom on every entry delta, new document card, typing indicator, or viewport/keyboard resize
-  useEffect(() => {
+  const lastEntry = entries[entries.length - 1];
+  const hasStreamingTextArrived =
+    lastEntry?.role === "assistant" && lastEntry.text.length > 0;
+  const showTypingIndicator = isSendingText && !hasStreamingTextArrived;
+
+  const handleFeedScroll = () => {
     const feed = feedRef.current;
     if (!feed) return;
+    const distanceFromBottom =
+      feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 96;
+  };
+
+  // Auto-scroll respecting user scroll-up; cancels both outer and inner RAF + timer cleanly
+  useEffect(() => {
+    const feed = feedRef.current;
+    if (!feed || !isNearBottomRef.current) return;
     const scrollToBottom = () => {
+      if (!isNearBottomRef.current) return;
       feed.scrollTop = feed.scrollHeight;
     };
+    let raf2: number | null = null;
     const raf1 = requestAnimationFrame(() => {
       scrollToBottom();
-      requestAnimationFrame(scrollToBottom);
+      raf2 = requestAnimationFrame(scrollToBottom);
     });
     const timer = window.setTimeout(scrollToBottom, 80);
     return () => {
       cancelAnimationFrame(raf1);
+      if (raf2 !== null) cancelAnimationFrame(raf2);
       window.clearTimeout(timer);
     };
-  }, [entries, isSendingText]);
+  }, [entries, showTypingIndicator]);
 
   useEffect(() => {
     const feed = feedRef.current;
     if (!feed || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      const distanceFromBottom =
-        feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-      if (distanceFromBottom < 140) {
+      if (isNearBottomRef.current) {
         feed.scrollTop = feed.scrollHeight;
       }
     });
@@ -99,17 +118,33 @@ export function TaquigrafiaPanel({
     return () => ro.disconnect();
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || isInputBlocked) return;
+    isNearBottomRef.current = true;
     setDraft("");
     onSendText(trimmed);
   };
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMsg((curr) => (curr === msg ? null : curr));
     }, 2600);
   };
@@ -129,6 +164,9 @@ export function TaquigrafiaPanel({
         "Corte do Mandato — Gabinete do Bento",
         `"${entry.text}" — Dep. Prof. Bento Meirelles (https://gabinetedobento.pages.dev)`
       );
+      if (result === "cancelled") {
+        return;
+      }
       const label =
         result === "shared"
           ? "Enviado!"
@@ -143,7 +181,11 @@ export function TaquigrafiaPanel({
           ? "Card PNG copiado! Cole no WhatsApp."
           : "Card PNG salvo no seu dispositivo!"
       );
-      window.setTimeout(() => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
         setCopiedMeta((curr) => (curr?.id === entry.id ? null : curr));
       }, 2600);
     } catch {
@@ -166,7 +208,7 @@ export function TaquigrafiaPanel({
         </div>
       )}
 
-      <div className="chat-feed" ref={feedRef}>
+      <div className="chat-feed" ref={feedRef} onScroll={handleFeedScroll}>
         {entries.map((entry) => {
           if (entry.document) {
             const doc = entry.document;
@@ -196,6 +238,10 @@ export function TaquigrafiaPanel({
                 {entry.text}
               </div>
             );
+          }
+
+          if (entry.role === "assistant" && !entry.text) {
+            return null;
           }
 
           const isAssistant = entry.role === "assistant";
@@ -240,7 +286,7 @@ export function TaquigrafiaPanel({
           );
         })}
 
-        {isSendingText && (
+        {showTypingIndicator && (
           <div className="msg-bubble is-system is-typing">
             Prof. Bento está problematizando sua fala...
           </div>
@@ -251,17 +297,35 @@ export function TaquigrafiaPanel({
         moves={suggestedMoves}
         disabled={isInputBlocked}
         onPickMove={(prompt) => {
-          if (!isInputBlocked) onSendText(prompt);
+          if (!isInputBlocked) {
+            isNearBottomRef.current = true;
+            onSendText(prompt);
+          }
         }}
       />
 
       <form className="chat-composer" onSubmit={handleSubmit}>
         <button
           type="button"
-          className={`composer-mic-btn ${isLive ? "is-live" : ""}`}
+          className={`composer-mic-btn ${
+            isLive ? "is-live" : isConnecting ? "is-connecting" : ""
+          }`}
+          disabled={isConnecting}
           onClick={onToggleVoiceCall}
-          title={isLive ? "Encerrar voz ao vivo" : "Falar por voz ao vivo"}
-          aria-label={isLive ? "Encerrar voz ao vivo" : "Falar por voz ao vivo"}
+          title={
+            isConnecting
+              ? "Conectando voz ao vivo..."
+              : isLive
+              ? "Encerrar voz ao vivo"
+              : "Falar por voz ao vivo"
+          }
+          aria-label={
+            isConnecting
+              ? "Conectando voz ao vivo"
+              : isLive
+              ? "Encerrar voz ao vivo"
+              : "Falar por voz ao vivo"
+          }
         >
           {isLive ? <MicOff size={18} /> : <Mic size={18} />}
         </button>
@@ -269,6 +333,7 @@ export function TaquigrafiaPanel({
         <input
           type="text"
           className="chat-input"
+          aria-label="Mensagem para o Prof. Bento"
           value={draft}
           disabled={obstructSecondsLeft > 0}
           onChange={(e) => setDraft(e.target.value)}

@@ -1,10 +1,6 @@
 import type { CSSProperties } from "react";
-import { FileText, Megaphone, Mic, MicOff, PhoneOff, Radio } from "lucide-react";
-import type {
-  AvatarMood,
-  BackstageInterrupt,
-  CabinetDocument,
-} from "../shared/gameState";
+import { FileText, Megaphone, Mic, MicOff, PhoneOff } from "lucide-react";
+import type { AvatarMood, CabinetDocument } from "../shared/gameState";
 import type { LiveConnectionState } from "../hooks/useGptLiveSession";
 
 interface AvatarStageProps {
@@ -20,7 +16,6 @@ interface AvatarStageProps {
   inputLevel: number;
   remainingSeconds: number;
   error: string | null;
-  activeInterrupt: BackstageInterrupt | null;
   documents: CabinetDocument[];
   onInspectDocument: (doc: CabinetDocument) => void;
   onStartLive: () => void;
@@ -66,7 +61,6 @@ export function AvatarStage({
   inputLevel,
   remainingSeconds,
   error,
-  activeInterrupt,
   documents,
   onInspectDocument,
   onStartLive,
@@ -100,21 +94,31 @@ export function AvatarStage({
           data-mood={activeMood}
           style={viewportStyle}
         >
-          {(Object.keys(AVATAR_SOURCES) as AvatarMood[]).map((key) => (
-            <img
-              key={key}
-              src={AVATAR_SOURCES[key]}
-              alt="Dep. Prof. Bento Meirelles"
-              className={`avatar-img ${activeMood === key ? "is-active" : ""}`}
-            />
-          ))}
+          {(Object.keys(AVATAR_SOURCES) as AvatarMood[]).map((key) => {
+            const isActive = activeMood === key;
+            return (
+              <img
+                key={key}
+                src={AVATAR_SOURCES[key]}
+                alt={isActive ? "Dep. Prof. Bento Meirelles" : ""}
+                aria-hidden={!isActive}
+                fetchPriority={isActive ? "high" : "low"}
+                decoding="async"
+                className={`avatar-img ${isActive ? "is-active" : ""}`}
+              />
+            );
+          })}
 
           <div className="avatar-vignette" />
           <div className="avatar-halo" />
 
           {/* Overlay de Estúdio / Liderança da Minoria */}
           <div className="stream-bug">
-            <span className={`stream-dot ${status === "live" || activeMood === "live" ? "is-live" : ""}`} />
+            <span
+              className={`stream-dot ${
+                status === "live" || activeMood === "live" ? "is-live" : ""
+              }`}
+            />
             <span>
               {status === "live"
                 ? isStandby
@@ -125,23 +129,14 @@ export function AvatarStage({
             <span className="stream-mood-pill">{MOOD_LABELS[activeMood]}</span>
           </div>
 
-          {/* Interrupção de Bastidor (Kauã / Matcha / Dep. Vavá / DCE) */}
-          {activeInterrupt && (
-            <div className="interrupt-ribbon" role="status">
-              <Radio size={13} />
-              <div>
-                <strong>{activeInterrupt.badge}</strong>
-                <span>{activeInterrupt.headline}</span>
-              </div>
-            </div>
-          )}
-
           {/* Selo de Obstrução Regimental */}
           {obstructSecondsLeft > 0 && (
             <div className="obstruct-overlay" role="alert">
               <Megaphone size={22} />
               <strong>OBSTRUÇÃO REGIMENTAL · TEMPO DE LIDERANÇA</strong>
-              <span>Prof. Bento palestrou por cima ({obstructSecondsLeft}s)...</span>
+              <span>
+                Prof. Bento palestrou por cima ({obstructSecondsLeft}s)...
+              </span>
             </div>
           )}
 
@@ -205,7 +200,10 @@ export function AvatarStage({
                   className={`btn-secondary ${isMuted ? "is-muted" : ""}`}
                   disabled={isForceMuted}
                   onClick={onToggleMute}
-                  aria-label={isMuted ? "Ativar microfone" : "Silenciar microfone"}
+                  aria-pressed={isMuted}
+                  aria-label={
+                    isMuted ? "Ativar microfone" : "Silenciar microfone"
+                  }
                 >
                   {isMuted ? <MicOff size={16} /> : <Mic size={16} />}
                   {isForceMuted ? "Obstruído" : isMuted ? "Mutado" : "Mic"}
@@ -225,20 +223,29 @@ export function AvatarStage({
           {status === "live" && (
             <div className="live-footer-meta">
               <div className="mic-meter-row">
-                <span>{isForceMuted ? "OBSTR." : isMuted ? "MUDO" : "MIC"}</span>
+                <span>
+                  {isForceMuted ? "OBSTR." : isMuted ? "MUDO" : "MIC"}
+                </span>
                 <div className="mic-meter-track">
                   <div
                     className="mic-meter-fill"
                     style={{
-                      width: `${isMuted ? 0 : Math.min(100, Math.round(inputLevel * 100))}%`,
+                      width: `${
+                        isMuted
+                          ? 0
+                          : Math.min(100, Math.round(inputLevel * 100))
+                      }%`,
                     }}
                   />
                 </div>
-                <span className="timer-inline">{formatTimer(remainingSeconds)}</span>
+                <span className="timer-inline">
+                  {formatTimer(remainingSeconds)}
+                </span>
                 <button
                   type="button"
                   className="timer-extend"
                   onClick={onExtendSession}
+                  aria-label="Estender chamada por 3 minutos"
                 >
                   +3m
                 </button>

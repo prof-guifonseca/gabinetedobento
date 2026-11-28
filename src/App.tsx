@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Radio } from "lucide-react";
 import { BroadcastHeader } from "./components/BroadcastHeader";
 import { CabinetMetersBar } from "./components/CabinetMetersBar";
 import { AvatarStage } from "./components/AvatarStage";
@@ -58,11 +59,25 @@ export default function App() {
   const accessCodeRef = useRef(accessCode);
   accessCodeRef.current = accessCode;
 
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const isSendingRef = useRef(false);
+
   const lastDeltaMetaRef = useRef<{
     role: "user" | "assistant";
     itemKey?: string;
     at: number;
   } | null>(null);
+
+  const handleUnauthorized = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem("gabinete_bento_code");
+    } catch {
+      // ignore storage errors
+    }
+    accessCodeRef.current = "";
+    setAccessCode("");
+    setShowAccessModal(true);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -86,6 +101,16 @@ export default function App() {
       .catch(() => {});
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+        chatAbortRef.current = null;
+      }
+      isSendingRef.current = false;
     };
   }, []);
 
@@ -226,12 +251,12 @@ export default function App() {
     onSystemEvent: appendSystemEvent,
     onMoodHint: (hint) => game.setTransientMood(hint),
     onLiveTurnComplete: handleLiveTurnComplete,
-    onUnauthorized: () => setShowAccessModal(true),
+    onUnauthorized: handleUnauthorized,
   });
   liveRef.current = live;
 
   const handleStartLive = () => {
-    if (requiresAccessCode && !accessCode) {
+    if (requiresAccessCode && !accessCodeRef.current) {
       setShowAccessModal(true);
       return;
     }
@@ -248,7 +273,7 @@ export default function App() {
       history: recentHistory,
       ledger: game.ledger,
       openingCue: scenario.liveOpeningCue,
-      accessCode,
+      accessCode: accessCodeRef.current,
     });
   };
 
@@ -261,9 +286,9 @@ export default function App() {
   };
 
   const handleSendText = async (message: string) => {
-    if (game.obstructSecondsLeft > 0) return;
+    if (game.obstructSecondsLeft > 0 || isSendingRef.current) return;
 
-    if (requiresAccessCode && !accessCode) {
+    if (requiresAccessCode && !accessCodeRef.current) {
       setShowAccessModal(true);
       return;
     }
@@ -285,8 +310,13 @@ export default function App() {
       }
     }
 
+    isSendingRef.current = true;
     setIsSendingText(true);
     game.setTransientMood("falando");
+
+    const abortController = new AbortController();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = abortController;
 
     const replyId = makeId("ast");
     const history: RecentTurn[] = entries
@@ -306,12 +336,16 @@ export default function App() {
           history,
           ledger: game.ledger,
           stream: true,
-          accessCode,
+          accessCode: accessCodeRef.current,
         }),
+        signal: abortController.signal,
       });
 
+      if (abortController.signal.aborted) return;
+
       if (res.status === 401) {
-        setShowAccessModal(true);
+        setEntries((prev) => prev.filter((item) => item.id !== userEntry.id));
+        handleUnauthorized();
         appendSystemEvent("Senha de gabinete necessária.");
         return;
       }
@@ -325,24 +359,32 @@ export default function App() {
       }
 
       let fullReply = "";
+      let sseError: string | null = null;
       const contentType = res.headers.get("Content-Type") || "";
 
       const processSseBlock = (block: string) => {
         let eventName = "message";
-        let dataLine = "";
+        const dataLines: string[] = [];
         for (const line of block.split("\n")) {
           if (line.startsWith("event:")) {
             eventName = line.slice(6).trim();
           } else if (line.startsWith("data:")) {
-            dataLine += line.slice(5).trim();
+            dataLines.push(line.slice(5).trim());
           }
         }
-        if (!dataLine) return;
+        const dataStr = dataLines.join("\n");
+        if (!dataStr) return;
         try {
-          const payload = JSON.parse(dataLine) as {
+          const payload = JSON.parse(dataStr) as {
             delta?: string;
             reply?: string;
+            error?: string;
           };
+          if (eventName === "error") {
+            sseError =
+              payload.error || "Erro durante a transmissão da Liderança.";
+            return;
+          }
           if (eventName === "delta" && payload.delta) {
             fullReply += payload.delta;
             const liveText = fullReply;
@@ -384,7 +426,9 @@ export default function App() {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          buffer = (buffer + decoder.decode(value, { stream: true }))
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n");
 
           const blocks = buffer.split("\n\n");
           buffer = blocks.pop() ?? "";
@@ -392,8 +436,26 @@ export default function App() {
             processSseBlock(block);
           }
         }
-        if (buffer.trim()) {
-          processSseBlock(buffer);
+
+        const tail = decoder.decode();
+        if (tail) {
+          buffer = (buffer + tail).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        }
+        for (const block of buffer.split("\n\n")) {
+          if (block.trim()) processSseBlock(block);
+        }
+
+        if (sseError) {
+          if (!fullReply.trim()) {
+            setEntries((prev) => prev.filter((item) => item.id !== replyId));
+          }
+          appendSystemEvent(sseError);
+          return;
+        }
+
+        if (!fullReply.trim()) {
+          setEntries((prev) => prev.filter((item) => item.id !== replyId));
+          return;
         }
       } else {
         const data = (await res.json().catch(() => ({}))) as { reply?: string };
@@ -413,7 +475,10 @@ export default function App() {
         }
       }
 
-      // UNLOCK CHAT IMMEDIATELY after reply finishes — run AI Director asynchronously in background!
+      if (abortController.signal.aborted) return;
+
+      // Unlock chat immediately after reply finishes — run AI Director asynchronously
+      isSendingRef.current = false;
       setIsSendingText(false);
 
       if (fullReply.trim()) {
@@ -424,7 +489,7 @@ export default function App() {
           .evaluateTurnWithDirector({
             userMessage: message,
             assistantReply: fullReply,
-            accessCode,
+            accessCode: accessCodeRef.current,
             nowLabel: formatNow(),
             isLive: false,
             onSystemEvent: appendSystemEvent,
@@ -442,14 +507,33 @@ export default function App() {
             }
           });
       }
-    } catch {
+    } catch (err) {
+      setEntries((prev) =>
+        prev.filter((item) => !(item.id === replyId && !item.text.trim()))
+      );
+      if (
+        abortController.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       appendSystemEvent("Falha de conexão com a Liderança da Minoria.");
     } finally {
+      if (chatAbortRef.current === abortController) {
+        chatAbortRef.current = null;
+      }
+      isSendingRef.current = false;
       setIsSendingText(false);
     }
   };
 
   const handleSelectScenario = (scenarioId: ScenarioId) => {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    isSendingRef.current = false;
+    setIsSendingText(false);
     if (live.status === "live" || live.status === "connecting") {
       live.disconnect();
     }
@@ -462,6 +546,7 @@ export default function App() {
   };
 
   const handleVerifiedAccessCode = (code: string) => {
+    accessCodeRef.current = code;
     setAccessCode(code);
     setShowAccessModal(false);
     try {
@@ -495,6 +580,16 @@ export default function App() {
         onResetChat={handleResetChat}
       />
 
+      {game.activeInterrupt && (
+        <div className="interrupt-ribbon" role="status" aria-live="polite">
+          <Radio size={14} className="interrupt-icon" />
+          <div>
+            <strong>{game.activeInterrupt.badge}</strong>
+            <span>{game.activeInterrupt.headline}</span>
+          </div>
+        </div>
+      )}
+
       <div className="cabinet-container">
         <CabinetMetersBar
           scenarioId={game.ledger.scenarioId}
@@ -517,7 +612,6 @@ export default function App() {
             inputLevel={live.inputLevel}
             remainingSeconds={live.remainingSeconds}
             error={live.error}
-            activeInterrupt={game.activeInterrupt}
             documents={game.ledger.documents}
             onInspectDocument={(doc) => game.setActiveDocument(doc)}
             onStartLive={handleStartLive}
@@ -531,7 +625,7 @@ export default function App() {
             headlineTicker={game.ledger.headlineTicker}
             scenarioBadge={activeScenario.badge}
             suggestedMoves={game.ledger.suggestedMoves}
-            isLive={live.status === "live"}
+            liveStatus={live.status}
             isSendingText={isSendingText}
             obstructSecondsLeft={game.obstructSecondsLeft}
             onSendText={(msg) => void handleSendText(msg)}

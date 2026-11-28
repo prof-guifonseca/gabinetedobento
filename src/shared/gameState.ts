@@ -358,6 +358,139 @@ export function sanitizeDirectorPatch(raw: unknown): DirectorPatch {
   };
 }
 
+export function evaluateSessionOutcome(ledger: SessionLedger): {
+  endedReason?: SessionEndReason;
+  endedTitle?: string;
+  endedSummary?: string;
+  justEnded: boolean;
+} {
+  if (ledger.endedReason) {
+    return {
+      endedReason: ledger.endedReason,
+      endedTitle: ledger.endedTitle,
+      endedSummary: ledger.endedSummary,
+      justEnded: false,
+    };
+  }
+
+  const nextMeters = ledger.meters;
+  const documents = ledger.documents;
+
+  if (nextMeters.paciencia <= 0) {
+    return {
+      endedReason: "bloqueado",
+      endedTitle: "Bloqueado no X + Nota de Repúdio Protocolada!",
+      endedSummary:
+        "A paciência epistemológica do Prof. Bento zerou. Ele te mandou ler o manual capa dura, encerrou a audiência e abriu uma thread de 47 posts contra você.",
+      justEnded: true,
+    };
+  }
+  if (
+    ledger.scenarioId === "planilha_excel" &&
+    nextMeters.romboBilhoes >= 250
+  ) {
+    return {
+      endedReason: "vitoria",
+      endedTitle: "Colapso da Planilha! R$ 250B+ em Emissão Soberana!",
+      endedSummary: `Você fez o Líder da Minoria propor R$ ${nextMeters.romboBilhoes} bilhões em gastos afetivos sem pestanejar. O Excel da Faria Lima derreteu ao vivo!`,
+      justEnded: true,
+    };
+  }
+  if (
+    ledger.scenarioId === "flagra_paris" &&
+    nextMeters.hipocrisia >= 85
+  ) {
+    return {
+      endedReason: "vitoria",
+      endedTitle: "Flagra Viral! Executiva pra Paris nos Trending Topics!",
+      endedSummary:
+        "Você arrancou a confissão completa do matcha de R$ 48, da cobertura e da classe executiva pra Paris como 'descanso laboral revolucionário'!",
+      justEnded: true,
+    };
+  }
+  if (
+    ledger.scenarioId === "padaria_esquina" &&
+    nextMeters.engajamento >= 75
+  ) {
+    return {
+      endedReason: "vitoria",
+      endedTitle: "Padaria Salva! Virou 'Coletivo do Pão Afetivo'!",
+      endedSummary:
+        "Genial: falando a língua do DCE, você convenceu o Bento a poupar sua padaria da estatização — e ainda ganhou um selo de 'Espaço Decolonial do Pão Francês'!",
+      justEnded: true,
+    };
+  }
+  if (
+    ledger.scenarioId === "kit_obstrucao_vava" &&
+    documents.length >= 2
+  ) {
+    return {
+      endedReason: "vitoria",
+      endedTitle: "Kit Obstrução Completo! Pauta do Dep. Vavá Travada!",
+      endedSummary: `A Liderança da Minoria protocolou ${documents.length} atos performáticos e rendeu 3 cortes virais — o Dep. Vavá espumou lá na Presidência!`,
+      justEnded: true,
+    };
+  }
+  if (
+    ledger.scenarioId !== "flagra_paris" &&
+    nextMeters.hipocrisia >= 100
+  ) {
+    return {
+      endedReason: "hipocrisia_viral",
+      endedTitle: "Cancelado na Própria Bolha! Vazou a Fatura do Matcha!",
+      endedSummary:
+        "A hipocrisia de luxo bateu 100%: o DCE convocou assembleia extraordinária pra cobrar a passagem de executiva pra Paris e o Bento fugiu pro podcast!",
+      justEnded: true,
+    };
+  }
+
+  return {
+    endedReason: undefined,
+    endedTitle: undefined,
+    endedSummary: undefined,
+    justEnded: false,
+  };
+}
+
+export function applyBackstageInterrupt(
+  ledger: SessionLedger,
+  interrupt: BackstageInterrupt
+): {
+  nextLedger: SessionLedger;
+  justEnded: boolean;
+} {
+  const delta = interrupt.meterDelta ?? {};
+  const nextMeters: CabinetMeters = {
+    engajamento: clamp(ledger.meters.engajamento + (delta.engajamento ?? 0), 0, 100),
+    romboBilhoes: clamp(ledger.meters.romboBilhoes + (delta.romboBilhoes ?? 0), 0, 999),
+    hipocrisia: clamp(ledger.meters.hipocrisia + (delta.hipocrisia ?? 0), 0, 100),
+    paciencia: clamp(ledger.meters.paciencia + (delta.paciencia ?? 0), 0, 100),
+  };
+
+  const triggeredInterruptIds = ledger.triggeredInterruptIds.includes(interrupt.id)
+    ? ledger.triggeredInterruptIds
+    : [...ledger.triggeredInterruptIds, interrupt.id];
+
+  const candidate: SessionLedger = {
+    ...ledger,
+    act: computeDramaticAct(ledger.turnCount, nextMeters),
+    meters: nextMeters,
+    triggeredInterruptIds,
+    headlineTicker: interrupt.headline,
+  };
+
+  const outcome = evaluateSessionOutcome(candidate);
+  return {
+    nextLedger: {
+      ...candidate,
+      endedReason: outcome.endedReason,
+      endedTitle: outcome.endedTitle,
+      endedSummary: outcome.endedSummary,
+    },
+    justEnded: outcome.justEnded,
+  };
+}
+
 export function applyDirectorPatch(
   ledger: SessionLedger,
   patch: DirectorPatch,
@@ -458,66 +591,7 @@ export function applyDirectorPatch(
     ? { text: trimmedReply, mood: patch.mood }
     : ledger.bestQuote;
 
-  // Scenario victory / defeat checks
-  let endedReason = ledger.endedReason;
-  let endedTitle = ledger.endedTitle;
-  let endedSummary = ledger.endedSummary;
-  let justEnded = false;
-
-  if (!endedReason) {
-    if (nextMeters.paciencia <= 0) {
-      endedReason = "bloqueado";
-      endedTitle = "Bloqueado no X + Nota de Repúdio Protocolada!";
-      endedSummary =
-        "A paciência epistemológica do Prof. Bento zerou. Ele te mandou ler o manual capa dura, encerrou a audiência e abriu uma thread de 47 posts contra você.";
-      justEnded = true;
-    } else if (
-      ledger.scenarioId === "planilha_excel" &&
-      nextMeters.romboBilhoes >= 250
-    ) {
-      endedReason = "vitoria";
-      endedTitle = "Colapso da Planilha! R$ 250B+ em Emissão Soberana!";
-      endedSummary = `Você fez o Líder da Minoria propor R$ ${nextMeters.romboBilhoes} bilhões em gastos afetivos sem pestanejar. O Excel da Faria Lima derreteu ao vivo!`;
-      justEnded = true;
-    } else if (
-      ledger.scenarioId === "flagra_paris" &&
-      nextMeters.hipocrisia >= 85
-    ) {
-      endedReason = "vitoria";
-      endedTitle = "Flagra Viral! Executiva pra Paris nos Trending Topics!";
-      endedSummary =
-        "Você arrancou a confissão completa do matcha de R$ 48, da cobertura e da classe executiva pra Paris como 'descanso laboral revolucionário'!";
-      justEnded = true;
-    } else if (
-      ledger.scenarioId === "padaria_esquina" &&
-      nextMeters.engajamento >= 75
-    ) {
-      endedReason = "vitoria";
-      endedTitle = "Padaria Salva! Virou 'Coletivo do Pão Afetivo'!";
-      endedSummary =
-        "Genial: falando a língua do DCE, você convenceu o Bento a poupar sua padaria da estatização — e ainda ganhou um selo de 'Espaço Decolonial do Pão Francês'!";
-      justEnded = true;
-    } else if (
-      ledger.scenarioId === "kit_obstrucao_vava" &&
-      documents.length >= 2
-    ) {
-      endedReason = "vitoria";
-      endedTitle = "Kit Obstrução Completo! Pauta do Dep. Vavá Travada!";
-      endedSummary = `A Liderança da Minoria protocolou ${documents.length} atos performáticos e rendeu 3 cortes virais — o Dep. Vavá espumou lá na Presidência!`;
-      justEnded = true;
-    } else if (
-      ledger.scenarioId !== "flagra_paris" &&
-      nextMeters.hipocrisia >= 100
-    ) {
-      endedReason = "hipocrisia_viral";
-      endedTitle = "Cancelado na Própria Bolha! Vazou a Fatura do Matcha!";
-      endedSummary =
-        "A hipocrisia de luxo bateu 100%: o DCE convocou assembleia extraordinária pra cobrar a passagem de executiva pra Paris e o Bento fugiu pro podcast!";
-      justEnded = true;
-    }
-  }
-
-  const nextLedger: SessionLedger = {
+  const candidateLedger: SessionLedger = {
     ...ledger,
     turnCount: nextTurn,
     act: nextAct,
@@ -534,16 +608,21 @@ export function applyDirectorPatch(
     gtsCriados,
     obstrucoesCount,
     bestQuote,
-    endedReason,
-    endedTitle,
-    endedSummary,
+  };
+
+  const outcome = evaluateSessionOutcome(candidateLedger);
+  const nextLedger: SessionLedger = {
+    ...candidateLedger,
+    endedReason: outcome.endedReason,
+    endedTitle: outcome.endedTitle,
+    endedSummary: outcome.endedSummary,
   };
 
   return {
     nextLedger,
     firedAction: patch.action,
     newDocument,
-    justEnded,
+    justEnded: outcome.justEnded,
   };
 }
 
@@ -560,7 +639,7 @@ export function classifyVisitorArchetype(ledger: SessionLedger): VisitorArchetyp
     return {
       id: "paparazzi_paris",
       title: "Paparazzi da Executiva",
-      subtitle: "Expos o matcha de R$ 48, o Uber Black e o simpósio em Paris com maestria cirúrgica.",
+      subtitle: "Expôs o matcha de R$ 48, o Uber Black e o simpósio em Paris com maestria cirúrgica.",
       stamp: "HIPOCRISIA EXPOSTA",
     };
   }

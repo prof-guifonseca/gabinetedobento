@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Download, ExternalLink, FileText, RotateCcw, X } from "lucide-react";
 import {
   classifyVisitorArchetype,
@@ -29,6 +29,38 @@ export function SessionSummaryModal({
 }: SessionSummaryModalProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const statusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setStatusMsg(null);
+      setBusy(false);
+      if (statusTimerRef.current !== null) {
+        window.clearTimeout(statusTimerRef.current);
+        statusTimerRef.current = null;
+      }
+      return;
+    }
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose]);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current !== null) {
+        window.clearTimeout(statusTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -39,6 +71,16 @@ export function SessionSummaryModal({
       ? ledger.endedTitle
       : "Resumo da Plenária";
 
+  const scheduleStatusClear = () => {
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+    }
+    statusTimerRef.current = window.setTimeout(() => {
+      statusTimerRef.current = null;
+      setStatusMsg(null);
+    }, 2600);
+  };
+
   const handleShare = async (mode: "copy" | "download") => {
     setBusy(true);
     try {
@@ -47,6 +89,7 @@ export function SessionSummaryModal({
       if (mode === "download") {
         downloadBlob(blob, filename);
         setStatusMsg("Boletim PNG salvo!");
+        scheduleStatusClear();
       } else {
         const res = await shareImageNativeOrCopy(
           blob,
@@ -54,15 +97,20 @@ export function SessionSummaryModal({
           `Boletim da Liderança da Minoria — ${arch.title}`,
           `Saí do Gabinete do Bento como "${arch.title}" (Rombo: R$ ${ledger.meters.romboBilhoes}B)! Testa lá: https://gabinetedobento.pages.dev`
         );
-        setStatusMsg(
-          res === "shared"
-            ? "Boletim compartilhado!"
-            : res === "copied"
-            ? "Card copiado! Cole no WhatsApp."
-            : "Boletim PNG salvo!"
-        );
+        if (res !== "cancelled") {
+          setStatusMsg(
+            res === "shared"
+              ? "Boletim compartilhado!"
+              : res === "copied"
+              ? "Card copiado! Cole no WhatsApp."
+              : "Boletim PNG salvo!"
+          );
+          scheduleStatusClear();
+        }
       }
-      window.setTimeout(() => setStatusMsg(null), 2600);
+    } catch {
+      setStatusMsg("Erro ao gerar PNG.");
+      scheduleStatusClear();
     } finally {
       setBusy(false);
     }
@@ -112,7 +160,9 @@ export function SessionSummaryModal({
           </div>
           <div className="summary-stat">
             <span>Emissão Soberana</span>
-            <strong className="nowrap-val">R$&nbsp;{ledger.meters.romboBilhoes}B</strong>
+            <strong className="nowrap-val">
+              R$&nbsp;{ledger.meters.romboBilhoes}B
+            </strong>
           </div>
           <div className="summary-stat">
             <span>Hipocrisia Exposta</span>
@@ -189,7 +239,7 @@ export function SessionSummaryModal({
         </div>
 
         <div className="trinca-bar">
-          <span className="trinca-label">VISITE OS VIZINHOS DA TRINCA CAÓTICA</span>
+          <span className="trinca-label">QUARTETO CAÓTICO DA CÂMARA</span>
           <div className="trinca-links">
             <a
               href="https://gabinetedovava.pages.dev"
@@ -206,6 +256,16 @@ export function SessionSummaryModal({
               className="trinca-pill"
             >
               Gab. 222 · Dep. Clarice <ExternalLink size={11} />
+            </a>
+            <a
+              href="https://plenariocaotico.pages.dev"
+              target="_blank"
+              rel="noreferrer"
+              className="trinca-pill"
+              style={{ borderColor: "rgba(212, 164, 70, 0.7)", fontWeight: 700 }}
+            >
+              🏛️ Plenário Caótico · Debate dos 4 ao Vivo{" "}
+              <ExternalLink size={11} />
             </a>
           </div>
         </div>

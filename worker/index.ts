@@ -1,8 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   DEFAULT_LIVE_VOICE,
   DIRECTOR_RESPONSE_SCHEMA,
+  FALLBACK_LIVE_VOICE,
   buildDirectorInstructions,
   buildLiveInstructions,
   buildTextInstructions,
@@ -11,17 +11,38 @@ import {
 } from "../src/shared/persona";
 import {
   clamp,
+  isDocumentAction,
   sanitizeDirectorPatch,
+  type CabinetDocument,
   type DirectorPatch,
   type ScenarioId,
   type SessionLedger,
 } from "../src/shared/gameState";
 import { SCENARIOS, createInitialLedger } from "../src/shared/scenarios";
 
-const app = new Hono<{ Bindings: Env }>();
+type AppEnv = {
+  Bindings: Env;
+  Variables: {
+    rawBody?: string;
+  };
+};
+
+const app = new Hono<AppEnv>();
 
 const PRESET_LIVE_VOICES = new Set(["tempo", "bossa", "stone", "ripple"]);
 const CUSTOM_VOICE_ID_RE = /^voice_[a-zA-Z0-9_-]{8,80}$/;
+const MAX_API_BODY_BYTES = 32 * 1024;
+const MAX_SDP_LENGTH = 24_000;
+const RATE_LIMIT_MAX_ENTRIES = 2000;
+const UPSTREAM_TIMEOUT_MS = 20_000;
+const CHAT_STREAM_TIMEOUT_MS = 45_000;
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
+};
 
 const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
 
@@ -29,11 +50,112 @@ export function resetRateLimitStore(): void {
   rateLimitStore.clear();
 }
 
+async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+function parseJsonBody<T>(c: Context<AppEnv>): T | null {
+  const raw = c.get("rawBody");
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
+app.use("*", async (c, next) => {
+  await next();
+  const headers = new Headers(c.res.headers);
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(key)) {
+      headers.set(key, value);
+    }
+  }
+  if (c.req.path.startsWith("/api/")) {
+    headers.set("Cache-Control", "no-store");
+  }
+  c.res = new Response(c.res.body, {
+    status: c.res.status,
+    statusText: c.res.statusText,
+    headers,
+  });
+});
+
+app.use("/api/*", async (c, next) => {
+  if (c.req.method === "POST") {
+    const origin = c.req.header("Origin");
+    if (origin) {
+      const reqOrigin = new URL(c.req.url).origin;
+      if (origin !== reqOrigin) {
+        return c.json({ error: "Origem não autorizada." }, 403);
+      }
+    }
+
+    const contentType = (c.req.header("Content-Type") || "").toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      return c.json(
+        { error: "Content-Type deve ser application/json." },
+        415
+      );
+    }
+
+    const contentLengthHeader = c.req.header("Content-Length");
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > MAX_API_BODY_BYTES) {
+        return c.json(
+          { error: "Payload excede o limite máximo permitido (32KB)." },
+          413
+        );
+      }
+    }
+
+    const bodyRead = await readBodyWithLimit(c.req.raw, MAX_API_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return c.json(
+        { error: "Payload excede o limite máximo permitido (32KB)." },
+        413
+      );
+    }
+    c.set("rawBody", bodyRead.text);
+  }
+  await next();
+});
+
 function getClientKey(request: Request, bucket: string): string {
-  const ip =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-    "local";
+  const ip = request.headers.get("CF-Connecting-IP")?.trim() || "local";
   return `${bucket}:${ip}`;
 }
 
@@ -48,10 +170,16 @@ function checkRateLimit(
   const existing = rateLimitStore.get(key);
 
   if (!existing || now >= existing.resetAt) {
+    if (existing) rateLimitStore.delete(key);
     rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
-    if (rateLimitStore.size > 2000) {
+    if (rateLimitStore.size > RATE_LIMIT_MAX_ENTRIES) {
       for (const [k, v] of rateLimitStore.entries()) {
         if (now >= v.resetAt) rateLimitStore.delete(k);
+      }
+      while (rateLimitStore.size > RATE_LIMIT_MAX_ENTRIES) {
+        const oldestKey = rateLimitStore.keys().next().value;
+        if (oldestKey === undefined) break;
+        rateLimitStore.delete(oldestKey);
       }
     }
     return { allowed: true, retryAfterSec: 0 };
@@ -92,26 +220,49 @@ async function sha256Bytes(input: string): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
 async function verifyAccessCode(
   provided: unknown,
   expected: string | undefined
 ): Promise<boolean> {
-  if (!expected || expected.trim() === "") {
+  const expectedTrimmed = expected?.trim() ?? "";
+  if (expectedTrimmed.length === 0) {
     return true;
   }
-  if (typeof provided !== "string" || provided.length === 0) {
+  if (typeof provided !== "string") {
+    return false;
+  }
+  const providedTrimmed = provided.trim();
+  if (providedTrimmed.length === 0) {
     return false;
   }
   const [a, b] = await Promise.all([
-    sha256Bytes(provided),
-    sha256Bytes(expected),
+    sha256Bytes(providedTrimmed),
+    sha256Bytes(expectedTrimmed),
   ]);
-  return timingSafeEqual(a, b);
+  return constantTimeEqual(a, b);
+}
+
+function sanitizeInlineText(value: string, maxLen: number): string {
+  return value
+    .replace(/[\r\n\u0000-\u001F\u007F]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
 }
 
 function sanitizeHistory(input: unknown, limit = 16): RecentTurn[] {
   if (!Array.isArray(input)) return [];
-  return input
+  const bounded = input.slice(-Math.max(limit * 2, 32));
+  return bounded
     .filter(
       (item): item is RecentTurn =>
         typeof item === "object" &&
@@ -124,8 +275,36 @@ function sanitizeHistory(input: unknown, limit = 16): RecentTurn[] {
     .slice(-limit)
     .map((item) => ({
       role: item.role,
-      content: item.content.slice(0, 1500),
+      content: item.content
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, " ")
+        .slice(0, 1500),
     }));
+}
+
+function sanitizeDocuments(input: unknown): CabinetDocument[] {
+  if (!Array.isArray(input)) return [];
+  const bounded = input.slice(-12);
+  const result: CabinetDocument[] = [];
+  for (let i = 0; i < bounded.length; i++) {
+    const raw = bounded[i];
+    if (typeof raw !== "object" || raw === null) continue;
+    const obj = raw as Record<string, unknown>;
+    const sanitized = sanitizeDirectorPatch({ action: obj.action });
+    if (!isDocumentAction(sanitized.action)) continue;
+    result.push({
+      id:
+        typeof obj.id === "string" && obj.id.trim()
+          ? sanitizeInlineText(obj.id, 40)
+          : `doc-${i + 1}`,
+      createdAt:
+        typeof obj.createdAt === "string"
+          ? sanitizeInlineText(obj.createdAt, 16)
+          : "",
+      turn: clamp(Math.round(Number(obj.turn) || i + 1), 1, 200),
+      action: sanitized.action,
+    });
+  }
+  return result;
 }
 
 function sanitizeLedgerInput(input: unknown): SessionLedger | undefined {
@@ -188,19 +367,21 @@ function sanitizeLedgerInput(input: unknown): SessionLedger | undefined {
     },
     facts: Array.isArray(raw.facts)
       ? raw.facts
+          .slice(-24)
           .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
           .slice(-10)
-          .map((f) => f.slice(0, 140))
+          .map((f) => sanitizeInlineText(f, 140))
+          .filter(Boolean)
       : [],
     recentTropes: Array.isArray(raw.recentTropes)
       ? raw.recentTropes
+          .slice(-24)
           .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
           .slice(-8)
-          .map((t) => t.slice(0, 48))
+          .map((t) => sanitizeInlineText(t, 48))
+          .filter(Boolean)
       : [],
-    documents: Array.isArray(raw.documents)
-      ? (raw.documents.slice(-12) as SessionLedger["documents"])
-      : [],
+    documents: sanitizeDocuments(raw.documents),
   };
 }
 
@@ -259,9 +440,12 @@ export function buildFallbackDirectorPatch(
     action = {
       type: "ativar_obstrucao",
       segundos: 4,
-      motivo: "Tempo de Liderança da Minoria! Respeite meu espaço de fala, camarada!",
+      motivo:
+        "Tempo de Liderança da Minoria! Respeite meu espaço de fala, camarada!",
     };
-  } else if (/(vai estudar|manual clássico|lê o manual|ler o manual)/.test(replyLower)) {
+  } else if (
+    /(vai estudar|manual clássico|lê o manual|ler o manual)/.test(replyLower)
+  ) {
     meterDelta.paciencia = -10;
     meterDelta.engajamento = 10;
     action = {
@@ -269,7 +453,9 @@ export function buildFallbackDirectorPatch(
       tituloLivro: "Manual Clássico Capa Dura (Ed. Anotada DCE)",
       motivo: "Falta leitura de manual antes de citar planilha do Excel!",
     };
-  } else if (/(nota de repúdio|repúdio veemente|repudiamos)/.test(replyLower)) {
+  } else if (
+    /(nota de repúdio|repúdio veemente|repudiamos)/.test(replyLower)
+  ) {
     meterDelta.engajamento = 12;
     action = {
       type: "protocolar_nota_repudio",
@@ -280,18 +466,26 @@ export function buildFallbackDirectorPatch(
         "Repudiamos veementemente toda tentativa de impor austericídio e metas fiscais sobre os afetos soberanos do povo.",
       assinaturas: 7,
     };
-  } else if (/(grupo de trabalho|ministério|subcomissão|bolsa-|imprimir moeda|emissão soberana|observatório)/.test(replyLower)) {
+  } else if (
+    /(grupo de trabalho|ministério|subcomissão|bolsa-|imprimir moeda|emissão soberana|observatório)/.test(
+      replyLower
+    )
+  ) {
     meterDelta.romboBilhoes = 65;
     meterDelta.engajamento = 10;
     action = {
       type: "criar_gt_ministerio",
-      nomeOrgao: "Grupo de Trabalho Interministerial de Emissão Soberana & Afetos",
+      nomeOrgao:
+        "Grupo de Trabalho Interministerial de Emissão Soberana & Afetos",
       custoBilhoes: 65,
       vagasDce: 2400,
-      objetivo: "Ressignificar o conceito burguês de planilha mediante relatório de 800 páginas.",
+      objetivo:
+        "Ressignificar o conceito burguês de planilha mediante relatório de 800 páginas.",
       prazoRelatorio: "36 meses renováveis",
     };
-  } else if (/(thread|fio|youtube|corte|tiktok|redes)/.test(replyLower)) {
+  } else if (
+    /(\bthread\b|\bfio\b|youtube|\bcorte\b|tiktok|\bredes\b)/.test(replyLower)
+  ) {
     meterDelta.engajamento = 14;
     action = {
       type: "postar_thread_x",
@@ -307,6 +501,20 @@ export function buildFallbackDirectorPatch(
   if (/(matcha|paris|executiva|cobertura|uber black)/.test(combined)) {
     meterDelta.hipocrisia = Math.max(meterDelta.hipocrisia, 18);
     meterDelta.paciencia -= 8;
+  }
+
+  // Mood-based baseline deltas so fallback turns never feel frozen at all-zero
+  if (mood === "crise") {
+    if (meterDelta.paciencia === 0) meterDelta.paciencia = -7;
+    if (meterDelta.engajamento === 0) meterDelta.engajamento = 6;
+  } else if (mood === "palestra") {
+    if (meterDelta.engajamento === 0) meterDelta.engajamento = 5;
+    if (meterDelta.paciencia === 0) meterDelta.paciencia = 3;
+  } else if (mood === "live") {
+    if (meterDelta.engajamento === 0) meterDelta.engajamento = 8;
+  } else if (mood === "matcha") {
+    meterDelta.hipocrisia = Math.max(meterDelta.hipocrisia, 14);
+    if (meterDelta.paciencia === 0) meterDelta.paciencia = -5;
   }
 
   const usedTropes: string[] = [];
@@ -336,8 +544,12 @@ app.get("/api/health", (c) => {
     liveModel: c.env.GPT_LIVE_MODEL || "gpt-live-1.1",
     textModel: c.env.OPENAI_TEXT_MODEL || "gpt-6-luna",
     defaultVoice: parseLiveVoice(c.env.DEFAULT_VOICE, DEFAULT_LIVE_VOICE),
-    requiresAccessCode: Boolean(c.env.ACCESS_CODE && c.env.ACCESS_CODE.trim() !== ""),
-    hasOpenAIKey: Boolean(c.env.OPENAI_API_KEY && c.env.OPENAI_API_KEY.trim() !== ""),
+    requiresAccessCode: Boolean(
+      c.env.ACCESS_CODE && c.env.ACCESS_CODE.trim() !== ""
+    ),
+    hasOpenAIKey: Boolean(
+      c.env.OPENAI_API_KEY && c.env.OPENAI_API_KEY.trim() !== ""
+    ),
   });
 });
 
@@ -346,15 +558,16 @@ app.post("/api/auth/verify", async (c) => {
   if (!rl.allowed) {
     c.header("Retry-After", String(rl.retryAfterSec));
     return c.json(
-      { error: "Muitas tentativas na portaria da Liderança. Aguarde um instante." },
+      {
+        error:
+          "Muitas tentativas na portaria da Liderança. Aguarde um instante.",
+      },
       429
     );
   }
 
-  let body: { accessCode?: unknown };
-  try {
-    body = await c.req.json();
-  } catch {
+  const body = parseJsonBody<{ accessCode?: unknown }>(c);
+  if (!body) {
     return c.json({ error: "Payload JSON inválido." }, 400);
   }
 
@@ -378,29 +591,33 @@ app.post("/api/live/session", async (c) => {
     );
   }
 
-  let body: {
+  const body = parseJsonBody<{
     sdp?: unknown;
     voice?: unknown;
     history?: unknown;
     ledger?: unknown;
     accessCode?: unknown;
-  };
-
-  try {
-    body = await c.req.json();
-  } catch {
+  }>(c);
+  if (!body) {
     return c.json({ error: "Payload JSON inválido." }, 400);
   }
 
   const authorized = await verifyAccessCode(body.accessCode, c.env.ACCESS_CODE);
   if (!authorized) {
     console.warn(
-      JSON.stringify({ event: "live_session_unauthorized", path: "/api/live/session" })
+      JSON.stringify({
+        event: "live_session_unauthorized",
+        path: "/api/live/session",
+      })
     );
     return c.json({ error: "Senha de gabinete inválida." }, 401);
   }
 
-  if (typeof body.sdp !== "string" || !body.sdp.includes("v=0")) {
+  if (
+    typeof body.sdp !== "string" ||
+    body.sdp.length > MAX_SDP_LENGTH ||
+    !body.sdp.includes("v=0")
+  ) {
     return c.json(
       { error: "SDP offer WebRTC ausente ou inválido." },
       400
@@ -412,12 +629,15 @@ app.post("/api/live/session", async (c) => {
       JSON.stringify({ event: "missing_openai_key", path: "/api/live/session" })
     );
     return c.json(
-      { error: "OPENAI_API_KEY não configurada no servidor." },
+      { error: "Configuração de voz indisponível no servidor." },
       500
     );
   }
 
-  const voice = parseLiveVoice(body.voice, c.env.DEFAULT_VOICE || DEFAULT_LIVE_VOICE);
+  const requestedVoice = parseLiveVoice(
+    body.voice,
+    c.env.DEFAULT_VOICE || DEFAULT_LIVE_VOICE
+  );
   const model = c.env.GPT_LIVE_MODEL || "gpt-live-1.1";
   const recentHistory = sanitizeHistory(body.history, 8);
   const ledger = sanitizeLedgerInput(body.ledger);
@@ -427,19 +647,22 @@ app.post("/api/live/session", async (c) => {
     JSON.stringify({
       event: "live_session_create_start",
       model,
-      voice,
+      voice: requestedVoice,
       recentTurns: recentHistory.length,
       scenarioId: ledger?.scenarioId ?? "livre",
     })
   );
 
-  const createUpstreamSession = async (withStandby: boolean) => {
+  const createUpstreamSession = async (
+    withStandby: boolean,
+    selectedVoice: string
+  ) => {
     const sessionConfig: Record<string, unknown> = {
       model,
       instructions,
       audio: {
         output: {
-          voice: formatLiveVoiceParam(voice),
+          voice: formatLiveVoiceParam(selectedVoice),
         },
       },
     };
@@ -461,13 +684,15 @@ app.post("/api/live/session", async (c) => {
           sdp: body.sdp,
         },
       }),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
   };
 
   try {
-    let upstream = await createUpstreamSession(true);
-    let rawText = await upstream.text();
+    let activeVoice = requestedVoice;
     let standbyEnabled = true;
+    let upstream = await createUpstreamSession(true, activeVoice);
+    let rawText = await upstream.text();
 
     if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
       console.warn(
@@ -478,7 +703,26 @@ app.post("/api/live/session", async (c) => {
         })
       );
       standbyEnabled = false;
-      upstream = await createUpstreamSession(false);
+      upstream = await createUpstreamSession(false, activeVoice);
+      rawText = await upstream.text();
+    }
+
+    if (
+      !upstream.ok &&
+      (upstream.status === 400 || upstream.status === 422) &&
+      CUSTOM_VOICE_ID_RE.test(activeVoice)
+    ) {
+      console.warn(
+        JSON.stringify({
+          event: "live_session_voice_fallback",
+          status: upstream.status,
+          failedVoice: activeVoice,
+          fallbackVoice: FALLBACK_LIVE_VOICE,
+          detail: rawText.slice(0, 260),
+        })
+      );
+      activeVoice = FALLBACK_LIVE_VOICE;
+      upstream = await createUpstreamSession(false, activeVoice);
       rawText = await upstream.text();
     }
 
@@ -488,19 +732,25 @@ app.post("/api/live/session", async (c) => {
           event: "live_session_upstream_error",
           status: upstream.status,
           model,
-          voice,
+          voice: activeVoice,
           detail: rawText.slice(0, 500),
         })
       );
+      if (upstream.status === 429) {
+        return c.json(
+          {
+            error:
+              "O estúdio de voz está congestionado no momento. Aguarde alguns segundos e tente novamente.",
+          },
+          429
+        );
+      }
       return c.json(
         {
-          error: "Falha ao inicializar conversa por voz com a OpenAI.",
-          status: upstream.status,
-          detail: rawText.slice(0, 400),
+          error:
+            "Falha ao inicializar conversa por voz com a Liderança. Tente novamente em instantes.",
         },
-        upstream.status >= 400 && upstream.status < 600
-          ? (upstream.status as 400 | 401 | 403 | 422 | 429 | 500 | 502 | 503)
-          : 502
+        502
       );
     }
 
@@ -514,7 +764,7 @@ app.post("/api/live/session", async (c) => {
         event: "live_session_created",
         sessionId: data.session?.id ?? "unknown",
         model,
-        voice,
+        voice: activeVoice,
         standbyEnabled,
       })
     );
@@ -524,7 +774,7 @@ app.post("/api/live/session", async (c) => {
         session: data.session,
         transport: data.transport,
         model,
-        voice,
+        voice: activeVoice,
         standbyEnabled,
       },
       201
@@ -537,7 +787,7 @@ app.post("/api/live/session", async (c) => {
       })
     );
     return c.json(
-      { error: "Erro interno ao negociar conexão de voz." },
+      { error: "Erro interno ao negociar conexão de voz. Tente novamente." },
       502
     );
   }
@@ -556,17 +806,14 @@ app.post("/api/chat", async (c) => {
     );
   }
 
-  let body: {
+  const body = parseJsonBody<{
     message?: unknown;
     history?: unknown;
     ledger?: unknown;
     stream?: unknown;
     accessCode?: unknown;
-  };
-
-  try {
-    body = await c.req.json();
-  } catch {
+  }>(c);
+  if (!body) {
     return c.json({ error: "Payload JSON inválido." }, 400);
   }
 
@@ -580,8 +827,11 @@ app.post("/api/chat", async (c) => {
   }
 
   if (!c.env.OPENAI_API_KEY) {
+    console.error(
+      JSON.stringify({ event: "missing_openai_key", path: "/api/chat" })
+    );
     return c.json(
-      { error: "OPENAI_API_KEY não configurada no servidor." },
+      { error: "Configuração do gabinete indisponível no servidor." },
       500
     );
   }
@@ -613,6 +863,25 @@ app.post("/api/chat", async (c) => {
     })
   );
 
+  const upstreamController = new AbortController();
+  const reqSignal = c.req.raw.signal;
+  const onReqAbort = () => upstreamController.abort();
+  if (reqSignal) {
+    if (reqSignal.aborted) {
+      upstreamController.abort();
+    } else {
+      reqSignal.addEventListener("abort", onReqAbort, { once: true });
+    }
+  }
+  const timeoutId = setTimeout(
+    () => upstreamController.abort(),
+    wantStream ? CHAT_STREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS
+  );
+  const clearAbortWiring = () => {
+    clearTimeout(timeoutId);
+    reqSignal?.removeEventListener("abort", onReqAbort);
+  };
+
   try {
     const upstream = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
@@ -627,9 +896,11 @@ app.post("/api/chat", async (c) => {
         max_output_tokens: 700,
         ...(wantStream ? { stream: true } : {}),
       }),
+      signal: upstreamController.signal,
     });
 
     if (!upstream.ok) {
+      clearAbortWiring();
       const rawText = await upstream.text();
       console.error(
         JSON.stringify({
@@ -638,10 +909,18 @@ app.post("/api/chat", async (c) => {
           detail: rawText.slice(0, 400),
         })
       );
+      if (upstream.status === 429) {
+        return c.json(
+          {
+            error:
+              "A Liderança está com muita demanda agora. Aguarde alguns segundos e tente novamente.",
+          },
+          429
+        );
+      }
       return c.json(
         {
-          error: "Falha ao conversar com o Bento.",
-          detail: rawText.slice(0, 300),
+          error: "Falha ao conversar com o Bento agora. Tente novamente.",
         },
         502
       );
@@ -651,65 +930,145 @@ app.post("/api/chat", async (c) => {
       const encoder = new TextEncoder();
       const decoder = new TextDecoder();
       const reader = upstream.body.getReader();
+      let closed = false;
 
       const sseStream = new ReadableStream({
         async start(controller) {
           let buffer = "";
           let fullReply = "";
+          let hadError = false;
 
           const emit = (event: string, data: Record<string, unknown>) => {
-            controller.enqueue(
-              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-            );
+            if (closed) return;
+            try {
+              controller.enqueue(
+                encoder.encode(
+                  `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+                )
+              );
+            } catch {
+              closed = true;
+            }
+          };
+
+          const processLine = (rawLine: string) => {
+            if (closed || hadError) return;
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) return;
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr || payloadStr === "[DONE]") return;
+
+            try {
+              const evt = JSON.parse(payloadStr) as Record<string, unknown>;
+              const evtType = String(evt.type ?? "");
+              if (evtType === "response.failed" || evtType === "error") {
+                hadError = true;
+                console.error(
+                  JSON.stringify({
+                    event: "text_chat_stream_error_event",
+                    evtType,
+                  })
+                );
+                emit("error", {
+                  error:
+                    "Instabilidade na resposta da Liderança. Tente enviar novamente.",
+                });
+                return;
+              }
+              if (
+                evtType === "response.output_text.delta" &&
+                typeof evt.delta === "string"
+              ) {
+                fullReply += evt.delta;
+                emit("delta", { delta: evt.delta });
+              } else if (
+                evtType === "response.output_text.done" &&
+                typeof evt.text === "string" &&
+                !fullReply
+              ) {
+                fullReply = evt.text;
+                emit("delta", { delta: evt.text });
+              }
+            } catch {
+              // ignore non-JSON SSE chunks
+            }
           };
 
           try {
-            while (true) {
+            while (!closed && !hadError) {
               const { done, value } = await reader.read();
               if (done) break;
-              buffer += decoder.decode(value, { stream: true });
+              buffer = (buffer + decoder.decode(value, { stream: true }))
+                .replace(/\r\n/g, "\n")
+                .replace(/\r/g, "\n");
 
               const lines = buffer.split("\n");
               buffer = lines.pop() ?? "";
-
               for (const rawLine of lines) {
-                const line = rawLine.trim();
-                if (!line.startsWith("data:")) continue;
-                const payloadStr = line.slice(5).trim();
-                if (!payloadStr || payloadStr === "[DONE]") continue;
+                processLine(rawLine);
+                if (hadError || closed) break;
+              }
+            }
 
-                try {
-                  const evt = JSON.parse(payloadStr) as Record<string, unknown>;
-                  const evtType = String(evt.type ?? "");
-                  if (
-                    evtType === "response.output_text.delta" &&
-                    typeof evt.delta === "string"
-                  ) {
-                    fullReply += evt.delta;
-                    emit("delta", { delta: evt.delta });
-                  } else if (
-                    evtType === "response.output_text.done" &&
-                    typeof evt.text === "string" &&
-                    !fullReply
-                  ) {
-                    fullReply = evt.text;
-                    emit("delta", { delta: evt.text });
-                  }
-                } catch {
-                  // ignore non-JSON SSE chunks
+            if (!closed && !hadError) {
+              const tail = decoder.decode();
+              if (tail) {
+                buffer = (buffer + tail)
+                  .replace(/\r\n/g, "\n")
+                  .replace(/\r/g, "\n");
+              }
+              if (buffer.trim()) {
+                for (const rawLine of buffer.split("\n")) {
+                  processLine(rawLine);
+                  if (hadError || closed) break;
                 }
               }
             }
           } catch (err) {
-            emit("error", {
-              error: err instanceof Error ? err.message : "Erro de streaming",
-            });
+            if (!closed && !hadError) {
+              hadError = true;
+              console.error(
+                JSON.stringify({
+                  event: "text_chat_stream_exception",
+                  error: err instanceof Error ? err.message : String(err),
+                })
+              );
+              emit("error", {
+                error:
+                  "A conexão com a Liderança foi interrompida. Tente novamente.",
+              });
+            }
           } finally {
-            const finalReply =
-              fullReply.trim() ||
-              "Olha, deu uma instabilidade aqui no sinal do gabinete — coisa de infraestrutura privatizada. Pode repetir sua colocação?";
-            emit("done", { reply: finalReply, model });
-            controller.close();
+            clearAbortWiring();
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore cancel error
+            }
+            if (!hadError && !closed) {
+              const finalReply =
+                fullReply.trim() ||
+                "Olha, deu uma instabilidade aqui no sinal do gabinete — coisa de infraestrutura privatizada. Pode repetir sua colocação?";
+              emit("done", { reply: finalReply, model });
+            }
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // already closed
+              }
+            }
+          }
+        },
+        async cancel() {
+          closed = true;
+          clearAbortWiring();
+          upstreamController.abort();
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
           }
         },
       });
@@ -718,13 +1077,14 @@ app.post("/api/chat", async (c) => {
         status: 200,
         headers: {
           "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
+          "Cache-Control": "no-store",
           Connection: "keep-alive",
         },
       });
     }
 
     const rawText = await upstream.text();
+    clearAbortWiring();
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
     const reply =
       extractResponseText(parsed) ||
@@ -735,6 +1095,7 @@ app.post("/api/chat", async (c) => {
       model,
     });
   } catch (err) {
+    clearAbortWiring();
     console.error(
       JSON.stringify({
         event: "text_chat_exception",
@@ -755,16 +1116,13 @@ app.post("/api/director", async (c) => {
     return c.json({ error: "Diretor ocupado, aguarde alguns segundos." }, 429);
   }
 
-  let body: {
+  const body = parseJsonBody<{
     userMessage?: unknown;
     assistantReply?: unknown;
     ledger?: unknown;
     accessCode?: unknown;
-  };
-
-  try {
-    body = await c.req.json();
-  } catch {
+  }>(c);
+  if (!body) {
     return c.json({ error: "Payload JSON inválido." }, 400);
   }
 
@@ -774,7 +1132,9 @@ app.post("/api/director", async (c) => {
   }
 
   const userMessage =
-    typeof body.userMessage === "string" ? body.userMessage.trim().slice(0, 800) : "";
+    typeof body.userMessage === "string"
+      ? body.userMessage.trim().slice(0, 800)
+      : "";
   const assistantReply =
     typeof body.assistantReply === "string"
       ? body.assistantReply.trim().slice(0, 1200)
@@ -794,9 +1154,7 @@ app.post("/api/director", async (c) => {
   }
 
   const model =
-    (c.env as unknown as Record<string, string | undefined>).OPENAI_DIRECTOR_MODEL ||
-    c.env.OPENAI_TEXT_MODEL ||
-    "gpt-6-luna";
+    c.env.OPENAI_DIRECTOR_MODEL || c.env.OPENAI_TEXT_MODEL || "gpt-6-luna";
 
   const callDirector = async (reasoningEffort?: "minimal" | "low") => {
     const payload: Record<string, unknown> = {
@@ -828,15 +1186,18 @@ app.post("/api/director", async (c) => {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
   };
 
   try {
     let upstream = await callDirector("minimal");
     if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+      await upstream.body?.cancel();
       upstream = await callDirector("low");
     }
     if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+      await upstream.body?.cancel();
       upstream = await callDirector(undefined);
     }
 
