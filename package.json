@@ -15,7 +15,7 @@
     "deploy:worker": "vite build && wrangler deploy"
   },
   "dependencies": {
-    "hono": "^4.7.10",
+    "hono": "^4.13.26",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
